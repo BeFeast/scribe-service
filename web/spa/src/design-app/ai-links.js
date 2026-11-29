@@ -90,43 +90,5 @@ export function formatAiLinkMeta(link) {
 	return parts.join(" · ");
 }
 
-/** Copy text that is still being fetched.
- *
- * Safari drops the click's user activation across `await fetch`, so a plain
- * `writeText` after the request fails there. Handing `clipboard.write` a
- * ClipboardItem whose value is a promise keeps the activation. Falls back to
- * `writeText` once the text resolves. Rejects when the text promise rejects
- * or no clipboard API is available. */
-export async function copyTextFromPromise(
-	textPromise,
-	clipboard = globalThis.navigator?.clipboard,
-	ClipboardItemCtor = globalThis.ClipboardItem,
-) {
-	if (!clipboard) {
-		await textPromise;
-		throw new Error("clipboard unavailable");
-	}
-	if (typeof clipboard.write === "function" && ClipboardItemCtor) {
-		try {
-			const blobPromise = Promise.resolve(textPromise).then(
-				(text) => new Blob([text], { type: "text/plain" }),
-			);
-			// Rejection is reported through `await textPromise` below.
-			blobPromise.catch(() => {});
-			const item = new ClipboardItemCtor({ "text/plain": blobPromise });
-			await clipboard.write([item]);
-			return await textPromise;
-		} catch (error) {
-			// The request itself failed: report that, not a clipboard error.
-			await textPromise;
-			if (typeof clipboard.writeText !== "function") throw error;
-		}
-	}
-	if (typeof clipboard.writeText !== "function") {
-		await textPromise;
-		throw new Error("clipboard unavailable");
-	}
-	const text = await textPromise;
-	await clipboard.writeText(text);
-	return text;
-}
+// Clipboard writes live in clipboard.js; re-exported for existing callers.
+export { copyTextFromPromise } from "./clipboard.js";

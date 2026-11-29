@@ -280,13 +280,21 @@ def test_core_route_wiring_uses_real_backend_actions_where_present() -> None:
     assert 'target_kind: "ai_transcript"' in ai_links
     assert 'AI_LINK_LABEL = "copy-for-ai"' in ai_links
     assert 'AI_EXPIRY_STORAGE_KEY = "scribe.copyForAi.expiry"' in ai_links
-    assert "body: JSON.stringify(aiLinkRequestBody(aiExpiry))" in transcript
+    assert "mintShareLink(aiLinkRequestBody(aiExpiry))" in transcript
     assert 'auth.protectedFetch("/api/share-links/" + link.id + "/revoke"' in transcript
     assert "activeAiLinks(await response.json())" in transcript
+    # Clipboard calls start inside the click (Safari drops activation across await).
+    clipboard = read("design-app/clipboard.js")
     assert "copyTextFromPromise(urlPromise)" in transcript
-    assert 'setCopied("err:ai")' in transcript
+    assert "copyText(reuse)" in transcript
+    assert "reusablePendingLink(pending, pendingKey)" in transcript
+    assert 'setCopied("blocked:" + statusKey)' in transcript
+    assert 'setCopied("err:" + statusKey)' in transcript
+    assert 'statusKey: "ai"' in transcript
+    assert 'new ClipboardItemCtor({ "text/plain": blob })' in clipboard
+    assert 'doc.execCommand("copy")' in clipboard
     # The only Copy for AI entry point must be a native, keyboard-reachable button.
-    assert "<CopyForAiItem onCopy={() => void copyForAi()}" in transcript
+    assert "<CopyForAiItem onCopy={copyForAi}" in transcript
     assert '<button type="button" className="sh-item sh-item-button"' in transcript
     assert 'onClick={() => void copyForAi()}>' not in transcript
     assert 'copyFromEndpoint("/transcripts/" + t.id + "/summary.md"' in transcript

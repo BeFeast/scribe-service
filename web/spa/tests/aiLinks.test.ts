@@ -226,6 +226,6 @@ describe("copyTextFromPromise", () => {
 	test("rejects when no clipboard exists", async () => {
 		await expect(
 			copyTextFromPromise(Promise.resolve("url"), null, undefined),
-		).rejects.toThrow("clipboard unavailable");
+		).rejects.toThrow("clipboard blocked");
 	});
 });

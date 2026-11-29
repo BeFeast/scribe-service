@@ -4,7 +4,8 @@ import { summaryPresentation } from "./summaryState.js";
 import { useAuth } from "../hooks/useAuth";
 import { IconAlert, IconArrow, IconCheck, IconClock, IconCopy, IconDownload, IconExternal, IconGlobe, IconLink, IconRSS, IconRefresh, IconSparkle, IconUser, IconWave, IconX } from "./icons.jsx";
 import { CURRENT_TRANSCRIPT, CURRENT_TRANSCRIPT_STATE, TRANSCRIPTS, fmtDuration, fmtRelative, fmtUsd, publicBaseUrl } from "./data.js";
-import { AI_EXPIRY_OPTIONS, activeAiLinks, aiLinkRequestBody, copyTextFromPromise, formatAiLinkMeta, readAiExpiry, writeAiExpiry } from "./ai-links.js";
+import { AI_EXPIRY_OPTIONS, activeAiLinks, aiLinkRequestBody, formatAiLinkMeta, readAiExpiry, writeAiExpiry } from "./ai-links.js";
+import { copyText, copyTextFromPromise, isClipboardBlocked, reusablePendingLink, selectElementText } from "./clipboard.js";
 // Transcript detail — title, meta, summary (rendered from MD), transcript body.
 
 const LANG_LABELS = {
@@ -37,28 +38,34 @@ export function TranscriptDetail({ id, navigate, onRefresh }) {
   if (CURRENT_TRANSCRIPT_STATE.loading) return <DetailState title="Loading transcript" body="Fetching /transcripts/{id}."/>;
   if (!t || CURRENT_TRANSCRIPT_STATE.error) return <DetailState title="Transcript unavailable" body={CURRENT_TRANSCRIPT_STATE.error || "No transcript is loaded."} navigate={navigate}/>;
 
+  // Clipboard calls start synchronously inside the click (Safari drops the
+  // user activation across `await`); see clipboard.js.
   function copy(text, key) {
-    try {
-      navigator.clipboard && navigator.clipboard.writeText(text);
-      setCopied(key); setTimeout(() => setCopied(null), 1600);
-    } catch (e) {
-      setCopied("err:" + key); setTimeout(() => setCopied(null), 2400);
-    }
+    copyText(text).then(
+      () => { setCopied(key); setTimeout(() => setCopied(null), 1600); },
+      () => { setCopied("err:" + key); setTimeout(() => setCopied(null), 2400); },
+    );
   }
-  async function copyFromEndpoint(path, key, fallback) {
+  function copyFromEndpoint(path, key, fallback) {
     setActionError(null);
-    try {
-      const response = await auth.protectedFetch(path, { cache: "no-store" });
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      copy(await response.text(), key);
-    } catch (error) {
-      if (fallback != null) copy(fallback, key);
-      else {
-        setCopied("err:" + key);
-        setActionError(error instanceof Error ? error.message : String(error));
-        setTimeout(() => setCopied(null), 2400);
+    const textPromise = (async () => {
+      try {
+        const response = await auth.protectedFetch(path, { cache: "no-store" });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return await response.text();
+      } catch (error) {
+        if (fallback != null) return fallback;
+        throw error;
       }
-    }
+    })();
+    copyTextFromPromise(textPromise).then(
+      () => { setCopied(key); setTimeout(() => setCopied(null), 1600); },
+      (error) => {
+        setCopied("err:" + key);
+        if (!isClipboardBlocked(error)) setActionError(error instanceof Error ? error.message : String(error));
+        setTimeout(() => setCopied(null), 2400);
+      },
+    );
   }
   async function download(kind) {
     setActionError(null);
@@ -256,6 +263,21 @@ function ShareSheet({ t, onClose, copy, copyFromEndpoint, download, auth, copied
   const [aiUrl, setAiUrl] = React.useState(null);
   const [aiBusy, setAiBusy] = React.useState(false);
   const [aiLinks, setAiLinks] = React.useState([]);
+  // A link whose copy the browser blocked: shown selected, and reused by the
+  // next click with the same expiry / visibility instead of minting another.
+  const [aiPending, setAiPending] = React.useState(null);
+  const [sharePending, setSharePending] = React.useState(null);
+  const [selectRequest, setSelectRequest] = React.useState(null);
+  const shareBusy = React.useRef(false);
+  const aiUrlRef = React.useRef(null);
+  const shareSchemeRef = React.useRef(null);
+  const sharePathRef = React.useRef(null);
+
+  React.useEffect(() => {
+    if (!selectRequest) return;
+    if (selectRequest.key === "ai") selectElementText(aiUrlRef.current);
+    else selectElementText(shareSchemeRef.current, sharePathRef.current);
+  }, [selectRequest]);
 
   async function loadAiLinks() {
     if (!hasTranscript) return;
@@ -286,7 +308,9 @@ function ShareSheet({ t, onClose, copy, copyFromEndpoint, download, auth, copied
 
   function isCopied(key)  { return copied === key; }
   function isErr(key)     { return copied === "err:" + key; }
+  function isBlocked(key) { return copied === "blocked:" + key; }
   function statusFor(key, label) {
+    if (isBlocked(key)) return <span className="sh-status err"><IconX size={11}/> blocked — link selected, ⌘C</span>;
     if (isErr(key))    return <span className="sh-status err"><IconX size={11}/> failed — clipboard blocked</span>;
     if (isCopied(key)) return <span className="sh-status ok"><IconCheck size={11}/> {label || "copied"}</span>;
     return null;
@@ -297,35 +321,66 @@ function ShareSheet({ t, onClose, copy, copyFromEndpoint, download, auth, copied
     writeAiExpiry(browserStorage(), key);
   }
 
-  async function copyForAi() {
+  // Copies a share link the click may first have to create. Must be called
+  // straight from the click handler: the clipboard call starts before any
+  // await. On a blocked clipboard the link stays visible and selected.
+  function copyLink({ statusKey, pending, pendingKey, setPending, mint, show }) {
+    const reuse = reusablePendingLink(pending, pendingKey);
+    const urlPromise = reuse ? Promise.resolve(reuse) : mint();
+    urlPromise.catch(() => {});
+    const copying = reuse ? copyText(reuse).then(() => reuse) : copyTextFromPromise(urlPromise);
+    return copying.then(
+      (url) => {
+        show(url);
+        setPending(null);
+        setCopied(statusKey);
+        setTimeout(() => setCopied((value) => (value === statusKey ? null : value)), 1600);
+      },
+      async (error) => {
+        const url = isClipboardBlocked(error) ? error.text : await urlPromise.catch(() => null);
+        if (url) {
+          show(url);
+          setPending({ key: pendingKey, url });
+          setCopied("blocked:" + statusKey);
+          setSelectRequest({ key: statusKey, at: Date.now() });
+          return;
+        }
+        setActionError(error instanceof Error ? error.message : String(error));
+        setCopied("err:" + statusKey);
+        setTimeout(() => setCopied((value) => (value === "err:" + statusKey ? null : value)), 2400);
+      },
+    );
+  }
+
+  async function mintShareLink(body) {
+    const response = await auth.protectedFetch("/api/transcripts/" + t.id + "/share-links", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    return response.json();
+  }
+
+  function copyForAi() {
     if (aiBusy) return;
     setAiBusy(true);
     setActionError(null);
-    const urlPromise = (async () => {
-      const response = await auth.protectedFetch("/api/transcripts/" + t.id + "/share-links", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(aiLinkRequestBody(aiExpiry)),
-      });
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      const body = await response.json();
-      if (!body.share_url) throw new Error("share link response has no share_url");
-      return body.share_url;
-    })();
-    try {
-      const url = await copyTextFromPromise(urlPromise);
-      setAiUrl(url);
-      setCopied("ai"); setTimeout(() => setCopied(null), 1600);
-    } catch (error) {
-      // A created link stays visible so it can be copied by hand.
-      const url = await urlPromise.catch(() => null);
-      if (url) setAiUrl(url);
-      setActionError(error instanceof Error ? error.message : String(error));
-      setCopied("err:ai"); setTimeout(() => setCopied(null), 2400);
-    } finally {
+    copyLink({
+      statusKey: "ai",
+      pending: aiPending,
+      pendingKey: aiExpiry,
+      setPending: setAiPending,
+      mint: async () => {
+        const body = await mintShareLink(aiLinkRequestBody(aiExpiry));
+        if (!body.share_url) throw new Error("share link response has no share_url");
+        return body.share_url;
+      },
+      show: setAiUrl,
+    }).finally(() => {
       setAiBusy(false);
       void loadAiLinks();
-    }
+    });
   }
 
   async function revokeAiLink(link) {
@@ -339,22 +394,21 @@ function ShareSheet({ t, onClose, copy, copyFromEndpoint, download, auth, copied
     }
   }
 
-  async function copyShareLink() {
-    try {
-      const response = await auth.protectedFetch("/api/transcripts/" + t.id + "/share-links", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target_kind: "page", label: visibility }),
-      });
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      const body = await response.json();
-      const url = body.share_url || (body.token ? `${baseUrl}/share/${body.token}` : fallbackShareUrl);
-      setShareUrl(url);
-      copy(url, "sl");
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
-      setCopied("err:sl"); setTimeout(() => setCopied(null), 2400);
-    }
+  function copyShareLink() {
+    if (shareBusy.current) return;
+    shareBusy.current = true;
+    setActionError(null);
+    copyLink({
+      statusKey: "sl",
+      pending: sharePending,
+      pendingKey: visibility,
+      setPending: setSharePending,
+      mint: async () => {
+        const body = await mintShareLink({ target_kind: "page", label: visibility });
+        return body.share_url || (body.token ? `${baseUrl}/share/${body.token}` : fallbackShareUrl);
+      },
+      show: setShareUrl,
+    }).finally(() => { shareBusy.current = false; });
   }
 
   return (
@@ -372,12 +426,14 @@ function ShareSheet({ t, onClose, copy, copyFromEndpoint, download, auth, copied
 
       {/* Primary action: the shortlink */}
       <div className="sh-url">
-        <span className="scheme">{displayShareUrl.scheme}</span>
-        <span className="path">{displayShareUrl.path}</span>
+        <span className="scheme" ref={shareSchemeRef}>{displayShareUrl.scheme}</span>
+        <span className="path" ref={sharePathRef}>{displayShareUrl.path}</span>
         <button className="btn primary"
-                onClick={() => void copyShareLink()}
+                onClick={copyShareLink}
                 style={{fontSize: 12, padding: "5px 10px"}}>
-          {isCopied("sl") ? <><IconCheck size={12}/> Copied</> : <><IconCopy size={12}/> Copy link</>}
+          {isCopied("sl") ? <><IconCheck size={12}/> Copied</>
+            : isBlocked("sl") ? <><IconX size={12}/> Selected · ⌘C</>
+            : <><IconCopy size={12}/> Copy link</>}
         </button>
       </div>
 
@@ -385,9 +441,9 @@ function ShareSheet({ t, onClose, copy, copyFromEndpoint, download, auth, copied
       {hasTranscript && (
         <div className="sh-section">
           <div className="sh-section-label">Copy for AI</div>
-          <CopyForAiItem onCopy={() => void copyForAi()} busy={aiBusy}
+          <CopyForAiItem onCopy={copyForAi} busy={aiBusy}
                          status={statusFor("ai", "link copied")}/>
-          {aiUrl && <div className="sh-ai-url" title="Copy for AI link">{aiUrl}</div>}
+          {aiUrl && <div className="sh-ai-url" ref={aiUrlRef} title="Copy for AI link">{aiUrl}</div>}
           <div className="sh-ai-expiry">
             <span className="sh-ai-expiry-label">expires</span>
             <div className="seg" role="group" aria-label="Copy for AI link expiry">
