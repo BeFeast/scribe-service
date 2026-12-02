@@ -52,7 +52,7 @@ from scribe.pipeline import (
 )
 from scribe.pipeline.frontmatter_inject import inject_author_frontmatter
 from scribe.pipeline.titles import normalize_title
-from scribe.worker import vast_attempts, vast_budget
+from scribe.worker import elevenlabs_budget, vast_attempts, vast_budget
 
 log = logging.getLogger("scribe.worker")
 
@@ -915,6 +915,9 @@ def process_job(session, job: Job) -> None:
                         ),
                         check_monthly_cap=lambda: _enforce_monthly_cap(vast_session_factory),
                         attempt_store=vast_attempts.JobVastAttempts(job_id, vast_session_factory),
+                        elevenlabs_budget=elevenlabs_budget.DbElevenLabsBudget(
+                            vast_session_factory, job_id
+                        ),
                     )
                     tr = transcribe_providers.transcribe_with_chain(
                         chain,
@@ -940,6 +943,8 @@ def process_job(session, job: Job) -> None:
                 job_log.info("whisper done", extra={
                     "stage": "whisper",
                     "provider": tr.provider,
+                    "segments": len(getattr(tr, "segments", None) or ()),
+                    "credits": getattr(tr, "credits", None),
                     "lang": tr.detected_language,
                     "vast_cost": tr.vast_cost,
                     "duration_seconds": tr.duration_seconds,
@@ -965,6 +970,8 @@ def process_job(session, job: Job) -> None:
                     # transcribe_provider_spend_usd_total instead.
                     vast_cost=tr.vast_cost if tr.provider == "vast" else None,
                     transcribe_provider=tr.provider,
+                    transcript_segments=getattr(tr, "segments", None),
+                    transcribe_credits=getattr(tr, "credits", None),
                     author_name=dl.author_name,
                     author_handle=dl.author_handle,
                     author_url=dl.author_url,

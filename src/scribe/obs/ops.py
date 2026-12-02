@@ -208,12 +208,27 @@ def _probe_codex() -> tuple[str, Status]:
     return f"last success {iso} ({int(age)}s ago)", status
 
 
+def _probe_elevenlabs() -> tuple[str, Status]:
+    """Account credits as last seen around an ElevenLabs transcription (no API
+    call here: the rollcall stays cheap and offline)."""
+    from scribe.pipeline.transcribe_providers import last_elevenlabs_subscription
+
+    sub = last_elevenlabs_subscription()
+    if sub is None:
+        return "no credit reading since start", "warn"
+    resets = sub.resets_at.date().isoformat() if sub.resets_at else "unknown"
+    share = sub.remaining / sub.limit if sub.limit else 0.0
+    fraction = float(settings.elevenlabs_alert_remaining_fraction)
+    status: Status = "ok" if share >= fraction else "warn"
+    return f"{sub.remaining}/{sub.limit} credits left ({share:.0%}), resets {resets}", status
+
+
 def _system_rollcall() -> list[dict]:
     """Best-effort probe of each external dependency. Each entry is
     `{"label": str, "value": str, "status": "ok|warn|err"}`; probe failures
     degrade to `warn` rather than raising. The Postgres probe owns its own
     short-lived session; no request-scoped session is needed here."""
-    return [
+    rollcall = [
         _probe("scribe-service", _probe_scribe_service),
         _probe("Worker", _probe_worker_pool),
         _probe("Postgres", _probe_postgres),
@@ -221,6 +236,9 @@ def _system_rollcall() -> list[dict]:
         _probe("Chhoto shortlinks", _probe_chhoto),
         _probe("codex CLI", _probe_codex),
     ]
+    if "elevenlabs" in settings.transcribe_providers:
+        rollcall.append(_probe("ElevenLabs credits", _probe_elevenlabs))
+    return rollcall
 
 
 # ---------------------------------------------------------------- readiness

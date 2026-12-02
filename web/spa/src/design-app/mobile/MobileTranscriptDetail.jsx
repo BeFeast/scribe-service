@@ -34,6 +34,7 @@ import {
 	fmtUsd,
 } from "../data.js";
 import { IconAlert, IconExternal, IconWave } from "../icons.jsx";
+import { transcribeMeta } from "../transcribe-meta.js";
 import { summaryPresentation } from "../summaryState.js";
 import { ShareSheet } from "./ShareSheet.jsx";
 
@@ -153,6 +154,12 @@ function DetailHead({ t, onShare }) {
 					<>
 						<span className="sep">·</span>
 						<span>{lang}</span>
+					</>
+				) : null}
+				{transcribeMeta(t) ? (
+					<>
+						<span className="sep">·</span>
+						<span>{transcribeMeta(t)}</span>
 					</>
 				) : null}
 				<span className="sep">·</span>

@@ -224,6 +224,13 @@ class Transcript(Base):
     # API), "local-whisper" (CPU), etc. NULL for legacy rows written before
     # the fallback chain existed.
     transcribe_provider: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Timed segments `[{start, end, text, speaker?}]` (seconds) from the
+    # provider, when it returned timings. NULL for legacy rows and providers
+    # without timings. See scribe.pipeline.segments.
+    transcript_segments: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True, deferred=True)
+    # ElevenLabs credits this transcription consumed (estimated from billed
+    # audio duration); input to the monthly Scribe credit cap. NULL otherwise.
+    transcribe_credits: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Video author / channel metadata captured from yt-dlp info-dict, surfaced
     # in summary frontmatter and the SPA Properties panel.
     author_name: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -312,3 +319,27 @@ class JobStageEvent(Base):
     details: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     job: Mapped[Job] = relationship(back_populates="stage_events")
+
+
+class ElevenLabsCreditEntry(Base):
+    """Durable ElevenLabs credit ledger (one row per transcription attempt).
+
+    A row is written as `reserved` with the estimate before the upload, under
+    a Postgres advisory lock, so concurrent workers cannot spend the same
+    headroom; it becomes `charged` with the billed credits (or `released`
+    with 0) when the attempt ends. Rows are independent of transcripts, so
+    deleting a transcript or a failed later slice never hides spend from the
+    monthly cap.
+    """
+
+    __tablename__ = "elevenlabs_credit_ledger"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    estimate: Mapped[int] = mapped_column(Integer, nullable=False)
+    credits: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

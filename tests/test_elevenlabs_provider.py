@@ -1,0 +1,559 @@
+"""ElevenLabs transcription provider: request shape, timed segments, credit
+guards and the fallback classification the chain relies on."""
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+
+from scribe.config import Settings
+from scribe.obs import metrics
+from scribe.pipeline import transcribe_providers
+from scribe.pipeline.transcribe_providers import (
+    ElevenLabsSubscription,
+    ElevenLabsTranscribeProvider,
+    TranscribeProviderError,
+    TranscribeProviderSkippedError,
+    TranscribeProviderTimeoutError,
+    TranscribeProviderUnavailableError,
+    TranscribeProviderUsageLimitError,
+    TranscribeRequest,
+    build_provider_chain,
+    transcribe_with_chain,
+)
+from scribe.pipeline.whisper_client import TranscribeResult
+
+RESET_UNIX = int(datetime(2026, 12, 22, 10, 28, 53, tzinfo=UTC).timestamp())
+
+
+@pytest.fixture(autouse=True)
+def _reset_state():
+    transcribe_providers._reset_breakers_for_test()
+    transcribe_providers._reset_elevenlabs_state_for_test()
+    yield
+    transcribe_providers._reset_breakers_for_test()
+    transcribe_providers._reset_elevenlabs_state_for_test()
+
+
+class _Resp:
+    def __init__(self, status: int, payload: dict | None = None, text: str = "") -> None:
+        self.status_code = status
+        self._payload = payload
+        self.text = text or (str(payload) if payload is not None else "")
+
+    def json(self) -> dict:
+        if self._payload is None:
+            raise ValueError("no json")
+        return self._payload
+
+
+def _settings(**overrides) -> Settings:
+    s = Settings()
+    s.elevenlabs_api_key = "xi-test"
+    for key, value in overrides.items():
+        setattr(s, key, value)
+    return s
+
+
+def _sub(used: int = 15_000, limit: int = 121_000) -> dict:
+    return {
+        "character_count": used,
+        "character_limit": limit,
+        "next_character_count_reset_unix": RESET_UNIX,
+    }
+
+
+def _words() -> list[dict]:
+    def w(text, start, end, speaker, kind="word"):
+        return {"text": text, "start": start, "end": end, "type": kind, "speaker_id": speaker}
+
+    sp = {"text": " ", "type": "spacing", "start": 0, "end": 0}
+    return [
+        w("Shalom", 0.5, 0.9, "speaker_0"), sp, w("everyone.", 1.0, 1.6, "speaker_0"),
+        w("[music]", 2.0, 5.0, "speaker_0", "audio_event"),
+        w("Thanks", 6.0, 6.4, "speaker_1"), sp, w("Dana.", 6.5, 7.0, "speaker_1"),
+    ]
+
+
+def _stt_payload(**overrides) -> dict:
+    payload = {
+        "language_code": "heb",
+        "language_probability": 0.98,
+        "text": "Shalom everyone. [music] Thanks Dana.",
+        "words": _words(),
+        "audio_duration_secs": 120.0,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _wav(tmp_path: Path, seconds: int = 120) -> Path:
+    wav = tmp_path / "input-16k.wav"
+    wav.write_bytes(b"\0" * (44 + 32_000 * seconds))
+    return wav
+
+
+def _install(monkeypatch, *, sub=None, stt=None, calls=None):
+    calls = calls if calls is not None else []
+    subs = sub if isinstance(sub, list) else [sub or _Resp(200, _sub())]
+
+    def fake_get(url, **kwargs):
+        calls.append(("GET", url, kwargs))
+        return subs.pop(0) if len(subs) > 1 else subs[0]
+
+    def fake_post(url, **kwargs):
+        calls.append(("POST", url, kwargs))
+        if isinstance(stt, Exception):
+            raise stt
+        return stt or _Resp(200, _stt_payload())
+
+    monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
+    monkeypatch.setattr(transcribe_providers.httpx, "post", fake_post)
+    return calls
+
+
+def _request(tmp_path: Path, duration: int | None = 120) -> TranscribeRequest:
+    return TranscribeRequest(
+        wav=_wav(tmp_path), title="Meeting", source_url="upload://x", duration_seconds=duration
+    )
+
+
+class _Budget:
+    """In-memory ElevenLabsBudget with the same checks as the DB ledger."""
+
+    def __init__(self, used: int = 0, fail: Exception | None = None) -> None:
+        self.used = used
+        self.fail = fail
+        self.reserved: dict[int, int] = {}
+        self.settled: dict[int, int] = {}
+        self.calls: list[dict] = []
+
+    def reserve(self, *, estimate, period_start, monthly_cap, available):
+        self.calls.append(dict(estimate=estimate, period_start=period_start,
+                               monthly_cap=monthly_cap, available=available))
+        if self.fail:
+            raise self.fail
+        available = available()
+        self.calls[-1]["available"] = available
+        if estimate + sum(self.reserved.values()) > available:
+            raise TranscribeProviderSkippedError(reason="elevenlabs_account_reserve")
+        if monthly_cap and self.used + estimate > monthly_cap:
+            raise TranscribeProviderSkippedError(reason="elevenlabs_monthly_cap")
+        rid = len(self.calls)
+        self.reserved[rid] = estimate
+        return rid
+
+    def settle(self, rid, credits):
+        self.reserved.pop(rid, None)
+        self.settled[rid] = credits
+        self.used += credits
+
+
+def test_registered_and_built_with_budget() -> None:
+    s = _settings()
+    s.transcribe_providers = ["elevenlabs", "groq", "vast"]
+    budget = _Budget()
+    chain = build_provider_chain(s, elevenlabs_budget=budget)
+    assert [p.name for p in chain] == ["elevenlabs", "groq", "vast"]
+    assert isinstance(chain[0], ElevenLabsTranscribeProvider)
+    assert chain[0]._budget is budget
+    assert chain[0].fallback_after_timeout is True
+
+
+def test_defaults() -> None:
+    s = Settings()
+    assert s.elevenlabs_api_key == ""
+    assert s.elevenlabs_model == "scribe_v3"
+    assert s.elevenlabs_diarize is True
+    assert 0 < s.elevenlabs_monthly_credit_cap < 121_000
+    assert s.elevenlabs_account_reserve_credits > 0
+    assert s.elevenlabs_alert_remaining_fraction == pytest.approx(0.20)
+
+
+def test_unavailable_without_api_key(tmp_path) -> None:
+    s = Settings()
+    s.elevenlabs_api_key = ""
+    with pytest.raises(TranscribeProviderUnavailableError) as exc:
+        ElevenLabsTranscribeProvider(s).transcribe(_request(tmp_path))
+    assert exc.value.reason == "elevenlabs_no_api_key"
+
+
+def test_success_builds_timed_segments_speakers_and_credits(monkeypatch, tmp_path) -> None:
+    calls = _install(monkeypatch)
+    before = metrics.elevenlabs_credits_used_total._value.get()
+    result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+
+    post = next(c for c in calls if c[0] == "POST")
+    assert post[1] == "https://api.elevenlabs.io/v1/speech-to-text"
+    assert post[2]["headers"] == {"xi-api-key": "xi-test"}
+    data = post[2]["data"]
+    assert data["model_id"] == "scribe_v3"
+    assert data["diarize"] == "true"
+    assert data["tag_audio_events"] == "true"
+    assert data["timestamps_granularity"] == "word"
+    assert "language_code" not in data
+    assert "no_verbatim" not in data
+
+    assert result.detected_language == "he"
+    assert result.credits == 37  # ceil(2 min × 18.4)
+    assert result.vast_cost == pytest.approx(37 * 22.0 / 121_000)
+    assert metrics.elevenlabs_credits_used_total._value.get() - before == 37
+    assert result.duration_seconds == pytest.approx(120.0)
+    assert result.segments == [
+        {"start": 0.5, "end": 5.0, "text": "Shalom everyone. [music]", "speaker": "speaker_0"},
+        {"start": 6.0, "end": 7.0, "text": "Thanks Dana.", "speaker": "speaker_1"},
+    ]
+    assert "2 speakers" in result.backend
+    assert "[00:00:00] Speaker 1: Shalom everyone. [music]" in result.transcript_md
+    assert "[00:00:06] Speaker 2: Thanks Dana." in result.transcript_md
+    assert "- Language probability: 0.980" in result.transcript_md
+    # Gauges refreshed from the subscription endpoint.
+    assert metrics.elevenlabs_credits_remaining._value.get() == 106_000
+    assert metrics.elevenlabs_credits_limit._value.get() == 121_000
+
+
+def test_language_hint_and_no_verbatim_forwarded(monkeypatch, tmp_path) -> None:
+    calls = _install(monkeypatch)
+    req = _request(tmp_path)
+    req.language = "ru"
+    ElevenLabsTranscribeProvider(_settings(elevenlabs_no_verbatim=True, elevenlabs_diarize=False)).transcribe(req)
+    data = next(c for c in calls if c[0] == "POST")[2]["data"]
+    assert data["language_code"] == "ru"
+    assert data["no_verbatim"] == "true"
+    assert data["diarize"] == "false"
+
+
+def test_account_reserve_routes_past_elevenlabs(monkeypatch, tmp_path) -> None:
+    calls = _install(monkeypatch, sub=_Resp(200, _sub(used=121_000 - 12_020)))
+    with pytest.raises(TranscribeProviderSkippedError) as exc:
+        ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert exc.value.reason == "elevenlabs_account_reserve"
+    assert not any(c[0] == "POST" for c in calls), "no upload when the reserve would be breached"
+
+
+def test_monthly_cap_refusal_skips_without_upload(monkeypatch, tmp_path) -> None:
+    calls = _install(monkeypatch)
+    budget = _Budget(used=99_990)
+    with pytest.raises(TranscribeProviderSkippedError) as exc:
+        ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
+    assert exc.value.reason == "elevenlabs_monthly_cap"
+    assert budget.calls[0]["period_start"] == datetime(2026, 11, 22, 10, 28, 53, tzinfo=UTC)
+    assert budget.calls[0]["available"] == 106_000 - 12_000
+    assert budget.calls[0]["monthly_cap"] == 100_000
+    assert not any(c[0] == "POST" for c in calls)
+
+
+def test_reservation_settled_with_billed_credits(monkeypatch, tmp_path) -> None:
+    _install(monkeypatch)
+    budget = _Budget(used=1_000)
+    result = ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
+    assert result.credits == 37
+    assert budget.settled == {1: 37}
+    assert budget.reserved == {}
+
+
+def test_failed_upload_releases_reservation(monkeypatch, tmp_path) -> None:
+    _install(monkeypatch, stt=_Resp(503, text="busy"))
+    budget = _Budget()
+    with pytest.raises(TranscribeProviderUnavailableError):
+        ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
+    assert budget.settled == {1: 0}
+
+
+def test_ledger_failure_skips_paid_call(monkeypatch, tmp_path) -> None:
+    calls = _install(monkeypatch)
+    budget = _Budget(fail=RuntimeError("db down"))
+    with pytest.raises(TranscribeProviderSkippedError) as exc:
+        ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
+    assert exc.value.reason == "elevenlabs_budget_unavailable"
+    assert not any(c[0] == "POST" for c in calls)
+
+
+def test_concurrent_reservations_share_headroom(monkeypatch, tmp_path) -> None:
+    # 12 050 left: one 37-credit job fits above the 12 000 reserve, a second
+    # in-flight one does not.
+    _install(monkeypatch, sub=_Resp(200, _sub(used=121_000 - 12_050)))
+    budget = _Budget()
+    provider = ElevenLabsTranscribeProvider(_settings(), budget=budget)
+    sub = provider.fetch_subscription()
+    first = provider._reserve(sub, 37)
+    with pytest.raises(TranscribeProviderSkippedError):
+        provider._reserve(sub, 37)
+    provider._settle(first, 37)
+
+
+def test_duration_estimated_from_wav_when_hint_missing(monkeypatch, tmp_path) -> None:
+    _install(monkeypatch, sub=_Resp(200, _sub(used=121_000 - 12_030)))
+    # 120 s wav → 37 credits; 12 030 left − 37 < 12 000 reserve.
+    with pytest.raises(TranscribeProviderSkippedError):
+        ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path, duration=None))
+
+
+@pytest.mark.parametrize(
+    ("status", "text", "error", "reason"),
+    [
+        (401, "invalid api key", TranscribeProviderUnavailableError, "elevenlabs_unauthorized"),
+        (402, "payment required", TranscribeProviderUsageLimitError, "elevenlabs_usage_limit"),
+        (429, "too many", TranscribeProviderUsageLimitError, "elevenlabs_usage_limit"),
+        (400, '{"detail":{"status":"quota_exceeded"}}', TranscribeProviderUsageLimitError, "elevenlabs_usage_limit"),
+        (503, "busy", TranscribeProviderUnavailableError, "elevenlabs_5xx"),
+        (422, "bad file", TranscribeProviderError, "elevenlabs_http_error"),
+    ],
+)
+def test_http_errors_are_classified_for_the_chain(monkeypatch, tmp_path, status, text, error, reason) -> None:
+    _install(monkeypatch, stt=_Resp(status, text=text))
+    with pytest.raises(error) as exc:
+        ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert exc.value.reason == reason
+
+
+def test_subscription_401_is_unavailable(monkeypatch, tmp_path) -> None:
+    _install(monkeypatch, sub=_Resp(401, text="unauthorized"))
+    with pytest.raises(TranscribeProviderUnavailableError) as exc:
+        ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert exc.value.reason == "elevenlabs_unauthorized"
+
+
+def test_timeout_is_provider_timeout(monkeypatch, tmp_path) -> None:
+    _install(monkeypatch, stt=httpx.ReadTimeout("slow"))
+    with pytest.raises(TranscribeProviderTimeoutError):
+        ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+
+
+def test_low_credit_alert_once_per_period(monkeypatch, tmp_path) -> None:
+    alerts: list[str] = []
+    monkeypatch.setattr(transcribe_providers, "send_admin_alert", lambda text: alerts.append(text) or True)
+    _install(monkeypatch, sub=_Resp(200, _sub(used=100_000)))  # 21 000 left < 20% of 121 000
+    provider = ElevenLabsTranscribeProvider(_settings())
+    provider.transcribe(_request(tmp_path))
+    provider.transcribe(_request(tmp_path))
+    assert len(alerts) == 1
+    assert "21000 of 121000" in alerts[0]
+    assert "2026-12-22" in alerts[0]
+
+
+def test_no_alert_when_credits_healthy(monkeypatch, tmp_path) -> None:
+    alerts: list[str] = []
+    monkeypatch.setattr(transcribe_providers, "send_admin_alert", lambda text: alerts.append(text) or True)
+    _install(monkeypatch)
+    ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert alerts == []
+
+
+def test_slices_offset_times_and_prefix_speakers(monkeypatch, tmp_path) -> None:
+    from scribe.pipeline import ffmpeg as ff
+
+    chunks = []
+    for i in range(2):
+        p = tmp_path / f"upload-{i:03d}.ogg"
+        p.write_bytes(b"ogg")
+        chunks.append(ff.UploadChunk(path=p, content_type="audio/ogg", offset_seconds=i * 1000.0))
+    seen: dict = {}
+
+    def fake_prepare(src, workdir, *, max_bytes, bitrate_kbps, compress_over_bytes):
+        seen.update(max_bytes=max_bytes, compress=compress_over_bytes)
+        return chunks
+
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", fake_prepare)
+    _install(monkeypatch)
+    result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert seen["compress"] == int(8.0 * 1024 * 1024)
+    assert seen["max_bytes"] == int(500.0 * 1024 * 1024)
+    assert [s["speaker"] for s in result.segments] == [
+        "c1_speaker_0", "c1_speaker_1", "c2_speaker_0", "c2_speaker_1",
+    ]
+    assert result.segments[2]["start"] == pytest.approx(1000.5)
+    assert "2 slices" in result.backend
+    assert result.credits == 74  # 2 × 120 s billed
+
+
+def test_period_start_handles_month_lengths() -> None:
+    sub = ElevenLabsSubscription(used=0, limit=1, resets_at=datetime(2027, 3, 31, tzinfo=UTC))
+    assert sub.period_start == datetime(2027, 2, 28, tzinfo=UTC)
+    sub = ElevenLabsSubscription(used=0, limit=1, resets_at=datetime(2027, 1, 5, tzinfo=UTC))
+    assert sub.period_start == datetime(2026, 12, 5, tzinfo=UTC)
+
+
+class _Fake:
+    def __init__(self, name, outcome, fallback_after_timeout=False):
+        self.name = name
+        self.outcome = outcome
+        self.fallback_after_timeout = fallback_after_timeout
+        self.calls = 0
+
+    def transcribe(self, request):
+        self.calls += 1
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+def _ok(provider: str) -> TranscribeResult:
+    return TranscribeResult(
+        transcript_md="# t\n\n## Transcript\n\nhi\n", detected_language="en", duration_seconds=1.0,
+        backend="fake", vast_instance_id=0, vast_cost=0.0, provider=provider,
+    )
+
+
+def test_chain_budget_exhaustion_falls_back_to_groq(tmp_path) -> None:
+    eleven = _Fake("elevenlabs", TranscribeProviderUsageLimitError(reason="elevenlabs_monthly_cap"), True)
+    groq = _Fake("groq", _ok("groq"), True)
+    vast = _Fake("vast", _ok("vast"))
+    result = transcribe_with_chain([eleven, groq, vast], _request(tmp_path))
+    assert result.provider == "groq"
+    assert vast.calls == 0
+
+
+def test_chain_reaches_vast_when_both_hosted_fail(tmp_path) -> None:
+    eleven = _Fake("elevenlabs", TranscribeProviderUnavailableError(reason="elevenlabs_unauthorized"), True)
+    groq = _Fake("groq", TranscribeProviderError(reason="groq_cost_cap"), True)
+    vast = _Fake("vast", _ok("vast"))
+    assert transcribe_with_chain([eleven, groq, vast], _request(tmp_path)).provider == "vast"
+
+
+def test_second_slice_failure_charges_first_slice(monkeypatch, tmp_path) -> None:
+    from scribe.pipeline import ffmpeg as ff
+
+    chunks = []
+    for i in range(2):
+        p = tmp_path / f"upload-{i:03d}.ogg"
+        p.write_bytes(b"ogg")
+        chunks.append(ff.UploadChunk(path=p, content_type="audio/ogg", offset_seconds=i * 120.0))
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", lambda *a, **k: chunks)
+    replies = iter([_Resp(200, _stt_payload()), _Resp(429, text="rate")])
+    monkeypatch.setattr(transcribe_providers.httpx, "get", lambda *a, **k: _Resp(200, _sub()))
+    monkeypatch.setattr(transcribe_providers.httpx, "post", lambda *a, **k: next(replies))
+    budget = _Budget()
+    with pytest.raises(TranscribeProviderUsageLimitError):
+        ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path, duration=240))
+    assert budget.settled == {1: 37}
+
+
+def test_partial_timings_keep_full_text(monkeypatch, tmp_path) -> None:
+    words = [
+        {"text": "שלום", "start": 0.1, "end": 0.5, "type": "word", "speaker_id": "speaker_0"},
+        {"text": " ", "type": "spacing"},
+        {"text": "חסר", "start": None, "end": None, "type": "word", "speaker_id": "speaker_0"},
+        {"text": " ", "type": "spacing"},
+        {"text": "עולם", "start": 1.0, "end": 1.4, "type": "word", "speaker_id": "speaker_0"},
+    ]
+    _install(monkeypatch, stt=_Resp(200, _stt_payload(text="שלום חסר עולם", words=words)))
+    result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert "שלום חסר עולם" in result.transcript_md
+    assert result.segments == [{"start": 0.1, "end": 1.4, "text": "שלום חסר עולם", "speaker": "speaker_0"}]
+
+
+def test_words_missing_falls_back_to_plain_text(monkeypatch, tmp_path) -> None:
+    _install(monkeypatch, stt=_Resp(200, _stt_payload(words=[])))
+    result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert result.segments is None
+    assert "Shalom everyone. [music] Thanks Dana." in result.transcript_md
+    assert "[00:00:00]" not in result.transcript_md
+
+
+def test_budget_skip_does_not_trip_breaker(tmp_path) -> None:
+    skip = TranscribeProviderSkippedError(reason="elevenlabs_monthly_cap")
+    groq = _Fake("groq", _ok("groq"), True)
+    for _ in range(5):
+        eleven = _Fake("elevenlabs", skip, True)
+        assert transcribe_with_chain([eleven, groq], _request(tmp_path)).provider == "groq"
+        assert eleven.calls == 1
+    assert transcribe_providers.get_breaker("elevenlabs").state == "closed"
+    eleven_ok = _Fake("elevenlabs", _ok("elevenlabs"), True)
+    assert transcribe_with_chain([eleven_ok, groq], _request(tmp_path)).provider == "elevenlabs"
+
+
+def test_budget_skip_hands_back_half_open_trial(tmp_path, monkeypatch) -> None:
+    from scribe.pipeline import summary_providers
+
+    now = [1000.0]
+    monkeypatch.setattr(summary_providers, "_now", lambda: now[0])
+    breaker = transcribe_providers.get_breaker("elevenlabs")
+    breaker.record("unavailable", mode="allow")
+    breaker.record("unavailable", mode="allow")
+    assert breaker.state == "tripped"
+    now[0] += 10_000
+    groq = _Fake("groq", _ok("groq"), True)
+    transcribe_with_chain(
+        [_Fake("elevenlabs", TranscribeProviderSkippedError(reason="elevenlabs_monthly_cap"), True), groq],
+        _request(tmp_path),
+    )
+    assert breaker.state == "half_open"
+    assert breaker.acquire() == "trial"
+
+
+def test_reservation_uses_exact_wav_length_not_metadata_hint(monkeypatch, tmp_path) -> None:
+    _install(monkeypatch)
+    budget = _Budget()
+    # Metadata says 60 s, the wav holds 120 s: reserve for 120 s + margin.
+    ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path, duration=60))
+    assert budget.calls[0]["estimate"] == 38
+
+
+@pytest.mark.parametrize("stt", [httpx.ReadTimeout("lost"), _Resp(200, text="[]")])
+def test_unconfirmed_outcome_keeps_slice_charged(monkeypatch, tmp_path, stt) -> None:
+    if isinstance(stt, _Resp):
+        stt._payload = []
+    _install(monkeypatch, stt=stt)
+    budget = _Budget()
+    with pytest.raises(TranscribeProviderError):
+        ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
+    assert budget.settled == {1: 37}
+
+
+def test_audio_event_cannot_hide_a_missing_word(monkeypatch, tmp_path) -> None:
+    words = [
+        {"text": "Please", "start": 0.0, "end": 0.4, "type": "word"},
+        {"text": " ", "type": "spacing"},
+        {"text": "[music]", "start": 0.5, "end": 1.0, "type": "audio_event"},
+        {"text": " ", "type": "spacing"},
+        {"text": "leave", "start": 1.1, "end": 1.4, "type": "word"},
+    ]
+    _install(monkeypatch, stt=_Resp(200, _stt_payload(text="Please never leave", words=words)))
+    result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert result.segments is None
+    assert "Please never leave" in result.transcript_md
+
+
+def test_unexpected_exception_hands_back_half_open_trial(tmp_path, monkeypatch) -> None:
+    from scribe.pipeline import summary_providers
+
+    now = [1000.0]
+    monkeypatch.setattr(summary_providers, "_now", lambda: now[0])
+    breaker = transcribe_providers.get_breaker("elevenlabs")
+    breaker.record("unavailable", mode="allow")
+    breaker.record("unavailable", mode="allow")
+    now[0] += 10_000
+    with pytest.raises(AttributeError):
+        transcribe_with_chain([_Fake("elevenlabs", AttributeError("bug"), True)], _request(tmp_path))
+    assert breaker.acquire() == "trial"
+
+
+def test_reservation_and_settlement_round_each_slice(monkeypatch, tmp_path) -> None:
+    from scribe.pipeline import ffmpeg as ff
+
+    wav = tmp_path / "input-16k.wav"
+    wav.write_bytes(b"\0" * (44 + 32_000 * 104))
+    offsets = [0.0, 27.0, 54.0, 81.0]
+    chunks = []
+    for i, off in enumerate(offsets):
+        p = tmp_path / f"upload-{i:03d}.ogg"
+        p.write_bytes(b"ogg")
+        chunks.append(ff.UploadChunk(path=p, content_type="audio/ogg", offset_seconds=off))
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", lambda *a, **k: chunks)
+    durations = iter([27.0, 27.0, 27.0, 23.0])
+    monkeypatch.setattr(transcribe_providers.httpx, "get", lambda *a, **k: _Resp(200, _sub()))
+    monkeypatch.setattr(
+        transcribe_providers.httpx, "post",
+        lambda *a, **k: _Resp(200, _stt_payload(audio_duration_secs=next(durations))),
+    )
+    budget = _Budget()
+    result = ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(
+        TranscribeRequest(wav=wav, title="t", source_url="upload://x")
+    )
+    # ceil(27/60*18.4)=9 ×3 + ceil(23/60*18.4)=8 → 35 billed; +1 spare per request reserved.
+    assert result.credits == 35
+    assert budget.settled == {1: 35}
+    assert budget.calls[0]["estimate"] == 9 * 3 + 8 + 4

@@ -103,3 +103,134 @@ def _spend(metrics_module, *, provider: str) -> float:
             if sample.name.endswith("_total") and sample.labels.get("provider") == provider:
                 return float(sample.value)
     return 0.0
+
+
+def test_elevenlabs_job_persists_segments_credits_and_counts_toward_cap(db_session, monkeypatch, tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from scribe.config import settings
+    from scribe.pipeline import summarizer as summarizer_module
+    from scribe.pipeline import transcribe_providers
+    from scribe.worker import loop as worker_loop
+
+    transcribe_providers._reset_breakers_for_test()
+    transcribe_providers._reset_elevenlabs_state_for_test()
+    from scribe.db.models import ElevenLabsCreditEntry as _Ledger
+
+    db_session.query(_Ledger).delete()
+    db_session.commit()
+
+    audio = tmp_path / "audio.m4a"
+    audio.write_text("audio", encoding="utf-8")
+    wav = tmp_path / "input-16k.wav"
+    wav.write_bytes(b"\0" * (44 + 32_000 * 60))
+
+    monkeypatch.setattr(settings, "transcribe_providers", ["elevenlabs", "groq", "vast"])
+    monkeypatch.setattr(settings, "elevenlabs_api_key", "xi-test")
+    monkeypatch.setattr(
+        worker_loop.downloader,
+        "download_audio",
+        lambda *_a, **_k: DownloadResult(
+            audio_path=audio, title="meeting", video_id="upload:meeting", duration_seconds=60,
+        ),
+    )
+    monkeypatch.setattr(worker_loop.ffmpeg, "to_wav_16k_mono", lambda *_a, **_k: wav)
+    reset = int((datetime.now(UTC) + timedelta(days=10)).timestamp())
+    monkeypatch.setattr(
+        transcribe_providers.httpx, "get",
+        lambda *_a, **_k: _FakeResp(200, {
+            "character_count": 1000, "character_limit": 121000,
+            "next_character_count_reset_unix": reset,
+        }),
+    )
+    words = [
+        {"text": "Shalom.", "start": 0.2, "end": 0.9, "type": "word", "speaker_id": "speaker_0"},
+        {"text": "Hi.", "start": 1.5, "end": 2.0, "type": "word", "speaker_id": "speaker_1"},
+    ]
+    monkeypatch.setattr(
+        transcribe_providers.httpx, "post",
+        lambda *_a, **_k: _FakeResp(200, {
+            "language_code": "heb", "language_probability": 0.99, "text": "Shalom. Hi.",
+            "words": words, "audio_duration_secs": 60.0,
+        }),
+    )
+    monkeypatch.setattr(
+        worker_loop.summarizer, "summarize",
+        lambda *_a, **_k: summarizer_module.SummaryResult(summary_md="summary", tags=["x"]),
+    )
+    monkeypatch.setattr(worker_loop.shutil, "rmtree", lambda *_a, **_k: None)
+
+    job = Job(url="upload://meeting", video_id="pending:meeting", status=JobStatus.downloading)
+    db_session.add(job)
+    db_session.commit()
+    worker_loop.process_job(db_session, job)
+
+    db_session.refresh(job)
+    transcript = db_session.query(Transcript).filter_by(job_id=job.id).one()
+    assert job.status == JobStatus.done
+    assert transcript.transcribe_provider == "elevenlabs"
+    assert transcript.lang == "he"
+    assert transcript.vast_cost is None
+    assert transcript.transcribe_credits == 19  # ceil(1 min × 18.4)
+    assert transcript.transcript_segments == [
+        {"start": 0.2, "end": 0.9, "text": "Shalom.", "speaker": "speaker_0"},
+        {"start": 1.5, "end": 2.0, "text": "Hi.", "speaker": "speaker_1"},
+    ]
+    assert "[00:00:01] Speaker 2: Hi." in transcript.transcript_md
+
+    from scribe.db.models import ElevenLabsCreditEntry
+    from scribe.worker import elevenlabs_budget
+
+    entry = db_session.query(ElevenLabsCreditEntry).filter_by(job_id=job.id).one()
+    assert (entry.status, entry.estimate, entry.credits) == ("charged", 20, 19)
+    factory = worker_loop.sessionmaker(bind=db_session.get_bind())
+    assert elevenlabs_budget.credits_used_since(factory, datetime.now(UTC) - timedelta(days=1)) == 19
+    # Deleting the transcript does not hide the spend from the monthly cap.
+    db_session.delete(transcript)
+    db_session.commit()
+    assert elevenlabs_budget.credits_used_since(factory, datetime.now(UTC) - timedelta(days=1)) == 19
+
+
+def test_elevenlabs_ledger_serialises_concurrent_reservations(db_session):
+    import threading
+    from datetime import UTC, datetime, timedelta
+
+    from scribe.db.models import ElevenLabsCreditEntry
+    from scribe.pipeline.transcribe_providers import TranscribeProviderSkippedError
+    from scribe.worker import elevenlabs_budget
+    from scribe.worker import loop as worker_loop
+
+    db_session.query(ElevenLabsCreditEntry).delete()
+    db_session.commit()
+    factory = worker_loop.sessionmaker(bind=db_session.get_bind())
+    budget = elevenlabs_budget.DbElevenLabsBudget(factory)
+    period = datetime.now(UTC) - timedelta(days=1)
+    results: list[object] = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+        barrier.wait()
+        try:
+            results.append(budget.reserve(estimate=19, period_start=period, monthly_cap=1000, available=lambda: 20))
+        except TranscribeProviderSkippedError as exc:
+            results.append(exc.reason)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(map(str, results))[-1] == "elevenlabs_account_reserve"
+    reservation = next(r for r in results if isinstance(r, int))
+    budget.settle(reservation, 19)
+    with pytest.raises(TranscribeProviderSkippedError) as exc:
+        budget.reserve(estimate=19, period_start=period, monthly_cap=30, available=lambda: 1000)
+    assert exc.value.reason == "elevenlabs_monthly_cap"
+    # The account counter has not caught up with the charge yet: a stale
+    # reading of 20 spare must not let a second 19-credit job through.
+    with pytest.raises(TranscribeProviderSkippedError) as exc:
+        budget.reserve(estimate=19, period_start=period, monthly_cap=1000, available=lambda: 20)
+    assert exc.value.reason == "elevenlabs_account_reserve"
+    released = budget.reserve(estimate=5, period_start=period, monthly_cap=30, available=lambda: 1000)
+    budget.settle(released, 0)
+    assert elevenlabs_budget.credits_used_since(factory, period) == 19

@@ -314,6 +314,39 @@ class Settings(BaseSettings):
     groq_transcribe_max_job_cost_usd: float = 0.50
     groq_transcribe_max_upload_mb: float = 24.0
 
+    # ElevenLabs Speech-to-Text ("elevenlabs" provider). Same opt-in contract
+    # as the hosted Whisper providers: no key → unavailable. Billing is in
+    # account credits (~18.4 credits per audio minute for scribe_v3); the key is
+    # shared with dictation clients, so two guards keep Scribe from draining
+    # the account:
+    #   * elevenlabs_monthly_credit_cap — Scribe's own credits per billing
+    #     period (sum of transcripts.transcribe_credits since the last reset);
+    #   * elevenlabs_account_reserve_credits — account credits that must stay
+    #     free after the job (dictation's share).
+    # Either guard routes the job to the next provider in the chain (usage
+    # limit), it never fails the job by itself. An admin alert fires once per
+    # billing period when the account's remaining credits fall below
+    # elevenlabs_alert_remaining_fraction of the limit.
+    elevenlabs_api_key: str = ""
+    elevenlabs_base_url: str = "https://api.elevenlabs.io"
+    elevenlabs_model: str = "scribe_v3"
+    elevenlabs_diarize: bool = True
+    elevenlabs_tag_audio_events: bool = True
+    elevenlabs_no_verbatim: bool = False
+    # Per-request timeout floor; long audio gets max(floor, 0.5 × duration).
+    elevenlabs_timeout_secs: int = 600
+    # Audio over this size is re-encoded to Opus before the upload; a single
+    # request holds files up to elevenlabs_max_upload_mb (Opus 32 kbps ≈ 0.24
+    # MB/min, so one request covers recordings far longer than Scribe sees).
+    elevenlabs_compress_over_mb: float = 8.0
+    elevenlabs_max_upload_mb: float = 500.0
+    elevenlabs_credits_per_minute: float = 18.4
+    # Creator plan: $22 for 121 000 credits.
+    elevenlabs_usd_per_credit: float = 22.0 / 121_000
+    elevenlabs_monthly_credit_cap: int = 100_000
+    elevenlabs_account_reserve_credits: int = 12_000
+    elevenlabs_alert_remaining_fraction: float = 0.20
+
     # Opus bitrate for audio re-encoded to fit a hosted upload limit. 32 kbps
     # mono speech is ~0.24 MB/min, transparent for Whisper (16 kHz input).
     hosted_transcribe_bitrate_kbps: int = 32

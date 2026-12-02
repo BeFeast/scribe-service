@@ -237,6 +237,14 @@ class TranscriptFull(TranscriptBrief):
     transcript_excerpt: str
     summary_md: str | None
     vast_cost: float | None = None
+    # Which provider transcribed this row (vast / groq / elevenlabs / ...),
+    # ElevenLabs credits it used, and whether timed segments are stored
+    # (GET /transcripts/:id/segments.json; transcript.md then carries
+    # [HH:MM:SS] paragraphs). speaker_count > 1 only with diarization.
+    transcribe_provider: str | None = None
+    transcribe_credits: int | None = None
+    has_timestamps: bool = False
+    speaker_count: int = 0
     # Archival media copy (#408). `media_available` is True when an uploaded
     # source was archived to R2; the SPA offers a download that resolves via
     # GET /transcripts/{id}/media (302 -> presigned URL). The raw object key is
@@ -246,6 +254,20 @@ class TranscriptFull(TranscriptBrief):
     media_content_type: str | None = None
     media_size_bytes: int | None = None
     media_error: str | None = None
+
+
+class TranscriptSegment(BaseModel):
+    start: float
+    end: float
+    text: str
+    speaker: str | None = None
+
+
+class TranscriptSegments(BaseModel):
+    transcript_id: int
+    transcribe_provider: str | None = None
+    speaker_count: int = 0
+    segments: list[TranscriptSegment]
 
 
 class JobStageView(BaseModel):

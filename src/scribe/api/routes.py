@@ -79,6 +79,8 @@ from scribe.api.schemas import (
     SystemSnapshot,
     TranscriptBrief,
     TranscriptFull,
+    TranscriptSegment,
+    TranscriptSegments,
     UserAdminCreate,
     UserAdminRoleUpdate,
     UserAdminView,
@@ -115,6 +117,7 @@ from scribe.obs.live_logs import job_log_buffer
 from scribe.pipeline import ffmpeg, media_store, prompts, summarizer, uploads
 from scribe.pipeline.downloader import initial_video_key, parse_youtube_video_id
 from scribe.pipeline.frontmatter_inject import inject_author_frontmatter
+from scribe.pipeline.segments import speaker_count
 from scribe.source_links import source_link_for_url
 
 _SHARE_HTML_TAGS = {
@@ -301,6 +304,10 @@ def _full(t: Transcript) -> TranscriptFull:
         original_title=t.original_title,
         summary_md=t.summary_md,
         vast_cost=t.vast_cost,
+        transcribe_provider=t.transcribe_provider,
+        transcribe_credits=t.transcribe_credits,
+        has_timestamps=bool(t.transcript_segments),
+        speaker_count=speaker_count(t.transcript_segments),
         media_available=t.media_object_key is not None,
         media_content_type=t.media_content_type,
         media_size_bytes=t.media_size_bytes,
@@ -2020,6 +2027,25 @@ def get_transcript_md(
 ) -> Response:
     t = _require_owned_transcript(transcript_id, session, actor)
     return Response(content=t.transcript_md, media_type="text/markdown; charset=utf-8")
+
+
+@router.get("/transcripts/{transcript_id}/segments.json", response_model=TranscriptSegments)
+def get_transcript_segments(
+    transcript_id: int,
+    session: Session = Depends(get_session),
+    actor: Actor = Depends(require_actor),
+) -> TranscriptSegments:
+    """Timed segments (seconds) with speaker labels when the provider returned
+    them. 404 when the transcript has no stored timings (legacy rows)."""
+    t = _require_owned_transcript(transcript_id, session, actor)
+    if not t.transcript_segments:
+        raise HTTPException(status_code=404, detail=f"transcript {transcript_id} has no timestamps")
+    return TranscriptSegments(
+        transcript_id=t.id,
+        transcribe_provider=t.transcribe_provider,
+        speaker_count=speaker_count(t.transcript_segments),
+        segments=[TranscriptSegment(**seg) for seg in t.transcript_segments],
+    )
 
 
 @router.get("/transcripts/{transcript_id}/summary.md")

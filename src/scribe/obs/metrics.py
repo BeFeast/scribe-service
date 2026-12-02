@@ -270,7 +270,7 @@ summary_map_reduce_chunks = Histogram(
 # provider (vast → optional openai / local-whisper) in order; a per-provider
 # circuit breaker short-circuits a provider that has failed often enough.
 #
-# result labels: success, usage_limit, unavailable, timeout, error, skipped_tripped.
+# result labels: success, usage_limit, unavailable, timeout, error, skipped_tripped, budget_skip (local credit budget, provider not called).
 transcribe_provider_calls_total = Counter(
     "scribe_transcribe_provider_calls_total",
     "Transcription provider invocations, labelled by provider and outcome.",
@@ -301,6 +301,28 @@ transcribe_provider_spend_usd_total = Counter(
     labelnames=("provider",),
 )
 
+
+# ElevenLabs account credits (shared with dictation clients), refreshed from
+# GET /v1/user/subscription around every ElevenLabs transcription. Alert when
+# remaining / limit drops under SCRIBE_ELEVENLABS_ALERT_REMAINING_FRACTION.
+elevenlabs_credits_remaining = Gauge(
+    "scribe_elevenlabs_credits_remaining",
+    "ElevenLabs account credits left in the current billing period (last observed).",
+)
+elevenlabs_credits_limit = Gauge(
+    "scribe_elevenlabs_credits_limit",
+    "ElevenLabs account credit limit for the current billing period (last observed).",
+)
+elevenlabs_credits_used_total = Counter(
+    "scribe_elevenlabs_credits_used_total",
+    "ElevenLabs credits consumed by Scribe transcriptions (estimated from audio duration).",
+)
+# reason labels: monthly_cap, account_reserve.
+elevenlabs_budget_rejections_total = Counter(
+    "scribe_elevenlabs_budget_rejections_total",
+    "Jobs routed past ElevenLabs by a credit guard, labelled by guard.",
+    labelnames=("reason",),
+)
 
 # Runtime-config load state at boot (#415). Exactly one label carries 1.0:
 #   infisical — the overlay was fetched from Infisical successfully;

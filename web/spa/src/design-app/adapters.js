@@ -49,6 +49,9 @@ export function adaptTranscript(row) {
 		summary_shortlink: row.summary_shortlink ?? null,
 		transcript_shortlink: row.transcript_shortlink ?? null,
 		original_title: row.original_title ?? null,
+		transcribe_provider: row.transcribe_provider ?? null,
+		has_timestamps: Boolean(row.has_timestamps),
+		speaker_count: Number(row.speaker_count ?? 0),
 	};
 }
 

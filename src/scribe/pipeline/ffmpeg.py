@@ -201,6 +201,7 @@ def prepare_upload_chunks(
     *,
     max_bytes: int,
     bitrate_kbps: int = 32,
+    compress_over_bytes: int | None = None,
 ) -> list[UploadChunk]:
     """Fit `wav` under a hosted API's per-request upload limit.
 
@@ -210,8 +211,12 @@ def prepare_upload_chunks(
     * If even the Opus file is too large, the audio is cut into equal
       contiguous time slices, each re-encoded from the wav, sized so every
       slice lands under ~90% of the limit.
+
+    `compress_over_bytes` (default: `max_bytes`) lowers the size above which
+    the wav is re-encoded even though it would fit, to keep uploads small.
     """
-    if max_bytes <= 0 or wav.stat().st_size <= max_bytes:
+    threshold = max_bytes if compress_over_bytes is None else min(compress_over_bytes, max_bytes)
+    if max_bytes <= 0 or wav.stat().st_size <= threshold:
         return [UploadChunk(path=wav, content_type="audio/wav", offset_seconds=0.0)]
 
     workdir.mkdir(parents=True, exist_ok=True)

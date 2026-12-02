@@ -1,5 +1,6 @@
 // biome-ignore-all lint: Claude Design source port; integration-only edits live in api/data/main.
 import React from "react";
+import { transcribeMeta } from "./transcribe-meta.js";
 import { summaryPresentation } from "./summaryState.js";
 import { useAuth } from "../hooks/useAuth";
 import { IconAlert, IconArrow, IconCheck, IconClock, IconCopy, IconDownload, IconExternal, IconGlobe, IconLink, IconRSS, IconRefresh, IconSparkle, IconUser, IconWave, IconX } from "./icons.jsx";
@@ -198,6 +199,7 @@ export function TranscriptDetail({ id, navigate, onRefresh }) {
         <div className="row" style={{gap: 6}}>
           <span className="mono muted" style={{fontSize: 11}}>
             ~{Math.round((t.duration_seconds || 1) / 60)} min · {t.lang}
+            {transcribeMeta(t) ? <> · {transcribeMeta(t)}</> : null}
           </span>
           <button className="btn ghost" onClick={() => download("transcript")} style={{fontSize: 12, padding: "4px 8px"}}>
             <IconDownload size={12}/> Download .md

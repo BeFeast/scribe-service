@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
+from scribe.pipeline.segments import speaker_count
 from scribe.pipeline.titles import _ENGAGEMENT_PREFIX
 from scribe.source_links import source_link_for_url
 
@@ -207,7 +208,7 @@ def ai_header_fields(
         candidates.append(("Parts available", str(parts)))
         for index, url in enumerate(part_urls, start=1):
             candidates.append((f"Part {index} of {parts}", url))
-    candidates.append(("Timestamps", "none"))
+    candidates.append(("Timestamps", _timestamps_value(transcript)))
     candidates.append(("Note", NOTE))
 
     fields: list[tuple[str, str]] = []
@@ -218,6 +219,17 @@ def ai_header_fields(
         if line:
             fields.append((key, line))
     return fields
+
+
+def _timestamps_value(transcript: Transcript) -> str:
+    segments = getattr(transcript, "transcript_segments", None)
+    if not segments:
+        return "none"
+    value = "[HH:MM:SS] at the start of each paragraph"
+    speakers = speaker_count(segments)
+    if speakers > 1:
+        value += f"; {speakers} speakers labelled Speaker N"
+    return value
 
 
 def render_ai_document(fields: Sequence[tuple[str, str]], body: str) -> str:

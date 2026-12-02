@@ -178,3 +178,27 @@ def test_system_rollcall_returns_six_entries(monkeypatch):
     for item in rollcall:
         assert set(item) == {"label", "value", "status"}
         assert item["status"] in {"ok", "warn", "err"}
+
+
+def test_rollcall_reports_elevenlabs_credits_when_in_chain(monkeypatch):
+    from datetime import UTC, datetime
+
+    from scribe.pipeline import transcribe_providers as tp
+
+    monkeypatch.setattr(ops, "_probe_postgres", lambda: ("stub", "ok"))
+    monkeypatch.setattr(ops.settings, "transcribe_providers", ["elevenlabs", "groq", "vast"])
+    tp._reset_elevenlabs_state_for_test()
+    try:
+        row = ops._system_rollcall()[-1]
+        assert row["label"] == "ElevenLabs credits"
+        assert row["status"] == "warn"
+        monkeypatch.setattr(tp, "_last_subscription", tp.ElevenLabsSubscription(
+            used=21_000, limit=121_000, resets_at=datetime(2026, 12, 22, tzinfo=UTC)))
+        row = ops._system_rollcall()[-1]
+        assert row == {"label": "ElevenLabs credits",
+                       "value": "100000/121000 credits left (83%), resets 2026-12-22", "status": "ok"}
+        monkeypatch.setattr(tp, "_last_subscription", tp.ElevenLabsSubscription(
+            used=110_000, limit=121_000, resets_at=None))
+        assert ops._system_rollcall()[-1]["status"] == "warn"
+    finally:
+        tp._reset_elevenlabs_state_for_test()

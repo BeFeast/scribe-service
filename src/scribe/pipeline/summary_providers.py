@@ -207,6 +207,14 @@ class CircuitBreaker:
 
             return "allow"
 
+    def release(self, *, mode: str) -> None:
+        """Give back an acquired call that never reached the provider (a local
+        budget decision): no outcome is recorded, and a half_open trial is
+        handed back so the next caller can take it."""
+        with self._lock:
+            if mode == "trial":
+                self._trial_in_progress = False
+
     def record(self, outcome: str, *, mode: str) -> None:
         """Record the outcome of a call that was previously acquired with `mode`.
 

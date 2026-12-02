@@ -32,6 +32,11 @@ from typing import Protocol
 from uuid import uuid4
 
 from scribe.config import settings
+from scribe.pipeline.segments import (
+    render_timestamped_text,
+    replace_transcript_body,
+    segments_from_payload,
+)
 
 VAST_API = "https://console.vast.ai/api/v0"
 VAST_IMAGE = "ghcr.io/befeast/scribe-service-vast:cuda12.4-whisper"
@@ -44,7 +49,7 @@ _MIN_RERUN_SECONDS = 600
 # polling for the full ready_timeout window.
 _VAST_FAILED_STATES = frozenset({"exited", "failed", "crashed", "offline", "error", "stopped"})
 
-REMOTE_TRANSCRIBE_SCRIPT = '#!/usr/bin/env -S uv run\n# /// script\n# requires-python = ">=3.10"\n# dependencies = [\n#   "faster-whisper>=1.1.1",\n# ]\n# ///\n\nimport argparse\nimport json\nimport re\nfrom datetime import datetime, timezone\nfrom pathlib import Path\n\nfrom faster_whisper import WhisperModel\n\n\ndef slugify(value: str) -> str:\n    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")\n    return slug or "transcript"\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser()\n    parser.add_argument("--audio-file", required=True)\n    parser.add_argument("--title", required=True)\n    parser.add_argument("--source-url", required=True)\n    parser.add_argument("--model-size", default="large-v3-turbo")\n    parser.add_argument("--compute-type", default="float16")\n    parser.add_argument("--language", default="auto")\n    parser.add_argument("--beam-size", type=int, default=5)\n    parser.add_argument("--output-json", required=True)\n    parser.add_argument("--output-markdown", required=True)\n    args = parser.parse_args()\n\n    language = None if args.language == "auto" else args.language\n    model = WhisperModel(args.model_size, device="cuda", compute_type=args.compute_type)\n    segments, info = model.transcribe(args.audio_file, language=language, beam_size=args.beam_size, vad_filter=True)\n    collected = list(segments)\n    transcript_text = " ".join(segment.text.strip() for segment in collected if segment.text.strip()).strip()\n    duration = max((segment.end for segment in collected), default=None)\n    detected_language = getattr(info, "language", None) or "unknown"\n    language_probability = getattr(info, "language_probability", None)\n    generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")\n    backend = f"faster-whisper ({args.model_size}, {args.compute_type}, cuda)"\n    probability_text = "unknown" if language_probability is None else f"{language_probability:.3f}"\n    duration_text = "unknown" if duration is None else f"{duration:.2f}s"\n\n    markdown = (\n        f"# {args.title}\\n\\n"\n        "## Metadata\\n"\n        f"- Source URL: {args.source_url}\\n"\n        "- Source audio: Vast remote yt-dlp/ffmpeg pipeline\\n"\n        f"- Transcription model: {backend}\\n"\n        f"- Detected language: {detected_language}\\n"\n        f"- Language probability: {probability_text}\\n"\n        f"- Duration: {duration_text}\\n"\n        f"- Generated at: {generated_at}\\n\\n"\n        "## Transcript\\n\\n"\n        f"{transcript_text}\\n"\n    )\n    Path(args.output_markdown).write_text(markdown, encoding="utf-8")\n    Path(args.output_json).write_text(\n        json.dumps(\n            {\n                "title": args.title,\n                "detected_language": detected_language,\n                "language_probability": language_probability,\n                "duration_seconds": duration,\n                "backend": backend,\n                "transcript_characters": len(transcript_text),\n            },\n            ensure_ascii=False,\n        ),\n        encoding="utf-8",\n    )\n    print(f"TITLE:{args.title}")\n    print(f"DETECTED_LANGUAGE:{detected_language}")\n    print(f"TRANSCRIBE_BACKEND:{backend}")\n    print(f"TRANSCRIPT_CHARACTERS:{len(transcript_text)}")\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n'
+REMOTE_TRANSCRIBE_SCRIPT = '#!/usr/bin/env -S uv run\n# /// script\n# requires-python = ">=3.10"\n# dependencies = [\n#   "faster-whisper>=1.1.1",\n# ]\n# ///\n\nimport argparse\nimport json\nimport re\nfrom datetime import datetime, timezone\nfrom pathlib import Path\n\nfrom faster_whisper import WhisperModel\n\n\ndef slugify(value: str) -> str:\n    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")\n    return slug or "transcript"\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser()\n    parser.add_argument("--audio-file", required=True)\n    parser.add_argument("--title", required=True)\n    parser.add_argument("--source-url", required=True)\n    parser.add_argument("--model-size", default="large-v3-turbo")\n    parser.add_argument("--compute-type", default="float16")\n    parser.add_argument("--language", default="auto")\n    parser.add_argument("--beam-size", type=int, default=5)\n    parser.add_argument("--output-json", required=True)\n    parser.add_argument("--output-markdown", required=True)\n    args = parser.parse_args()\n\n    language = None if args.language == "auto" else args.language\n    model = WhisperModel(args.model_size, device="cuda", compute_type=args.compute_type)\n    # condition_on_previous_text=False stops the decoder from looping the last\n    # phrase over music; hallucination_silence_threshold (needs word timestamps)\n    # drops text invented over long silences.\n    segments, info = model.transcribe(\n        args.audio_file,\n        language=language,\n        beam_size=args.beam_size,\n        vad_filter=True,\n        vad_parameters={"threshold": 0.5, "min_silence_duration_ms": 1000, "speech_pad_ms": 200},\n        condition_on_previous_text=False,\n        word_timestamps=True,\n        hallucination_silence_threshold=2.0,\n    )\n    collected = list(segments)\n    timed_segments = [\n        {"start": round(float(segment.start), 2), "end": round(float(segment.end), 2), "text": segment.text.strip()}\n        for segment in collected\n        if segment.text.strip()\n    ]\n    transcript_text = " ".join(segment.text.strip() for segment in collected if segment.text.strip()).strip()\n    duration = max((segment.end for segment in collected), default=None)\n    detected_language = getattr(info, "language", None) or "unknown"\n    language_probability = getattr(info, "language_probability", None)\n    generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")\n    backend = f"faster-whisper ({args.model_size}, {args.compute_type}, cuda)"\n    probability_text = "unknown" if language_probability is None else f"{language_probability:.3f}"\n    duration_text = "unknown" if duration is None else f"{duration:.2f}s"\n\n    markdown = (\n        f"# {args.title}\\n\\n"\n        "## Metadata\\n"\n        f"- Source URL: {args.source_url}\\n"\n        "- Source audio: Vast remote yt-dlp/ffmpeg pipeline\\n"\n        f"- Transcription model: {backend}\\n"\n        f"- Detected language: {detected_language}\\n"\n        f"- Language probability: {probability_text}\\n"\n        f"- Duration: {duration_text}\\n"\n        f"- Generated at: {generated_at}\\n\\n"\n        "## Transcript\\n\\n"\n        f"{transcript_text}\\n"\n    )\n    Path(args.output_markdown).write_text(markdown, encoding="utf-8")\n    Path(args.output_json).write_text(\n        json.dumps(\n            {\n                "title": args.title,\n                "detected_language": detected_language,\n                "language_probability": language_probability,\n                "duration_seconds": duration,\n                "backend": backend,\n                "transcript_characters": len(transcript_text),\n                "segments": timed_segments,\n            },\n            ensure_ascii=False,\n        ),\n        encoding="utf-8",\n    )\n    print(f"TITLE:{args.title}")\n    print(f"DETECTED_LANGUAGE:{detected_language}")\n    print(f"TRANSCRIBE_BACKEND:{backend}")\n    print(f"TRANSCRIPT_CHARACTERS:{len(transcript_text)}")\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n'
 
 
 class WhisperError(RuntimeError):
@@ -145,6 +150,14 @@ class TranscribeResult:
     # carries the provider's estimated USD spend regardless of provider; only
     # the Vast path persists it to transcripts.vast_cost (daily-cap input).
     provider: str = "vast"
+    # Timed segments `{start, end, text, speaker?}` in seconds from the start
+    # of the audio, when the provider returns them (persisted to
+    # transcripts.transcript_segments). None = provider gave no timings.
+    segments: list[dict] | None = None
+    # ElevenLabs credits this transcription consumed (None for other
+    # providers); persisted to transcripts.transcribe_credits for the
+    # monthly Scribe credit cap.
+    credits: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1238,13 +1251,18 @@ def _transcribe_on_instance(
             )
 
         result = json.loads(local_json.read_text(encoding="utf-8"))
+        transcript_md = local_md.read_text(encoding="utf-8")
+        segments = segments_from_payload(result.get("segments"))
+        if segments:
+            transcript_md = replace_transcript_body(transcript_md, render_timestamped_text(segments))
         return TranscribeResult(
-            transcript_md=local_md.read_text(encoding="utf-8"),
+            transcript_md=transcript_md,
             detected_language=str(result.get("detected_language") or "unknown"),
             duration_seconds=result.get("duration_seconds"),
             backend=str(result.get("backend") or ""),
             vast_instance_id=rental.attempt.instance_id,
             vast_cost=0.0,
+            segments=segments,
         )
 
 

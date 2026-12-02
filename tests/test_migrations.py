@@ -136,6 +136,7 @@ def test_alembic_full_chain_on_fresh_db(fresh_db_url):
         assert "owners" in tables, f"upgrade head did not create owners (got {tables})"
         assert "users" in tables, f"upgrade head did not create users (got {tables})"
         assert "extension_tokens" in tables, f"upgrade head did not create extension_tokens (got {tables})"
+        assert "elevenlabs_credit_ledger" in tables, "revision n8o9p0q1r011 did not create the credit ledger"
         assert "transcript_share_links" in tables, (
             "upgrade head did not create transcript_share_links — "
             "revision f2a3b4c5d602 likely silent-noop'd"
@@ -182,6 +183,10 @@ def test_alembic_full_chain_on_fresh_db(fresh_db_url):
         )
         assert "owner_id" in transcripts_cols, (
             "transcripts.owner_id missing after auth ownership migration"
+        )
+        assert {"transcript_segments", "transcribe_credits"} <= transcripts_cols, (
+            "transcripts segments/credits missing after upgrade head — "
+            "revision n8o9p0q1r011 likely silent-noop'd"
         )
 
         users_cols = _column_names(eng, "users")
