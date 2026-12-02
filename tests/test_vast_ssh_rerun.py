@@ -195,6 +195,11 @@ def worker_market(monkeypatch, market):
 
     monkeypatch.setattr(settings, "transcribe_providers", ["vast"])
     monkeypatch.setattr(settings, "vast_monthly_cap_usd", 0)
+    # Cross-job host reputation reads every job's attempts in the shared test
+    # DB; keep these scenarios about the per-job rerun budget only.
+    from scribe.worker.vast_attempts import JobVastAttempts
+
+    monkeypatch.setattr(JobVastAttempts, "host_reputation", lambda self: wc.HostReputation())
     monkeypatch.setattr(loop.downloader, "download_audio", lambda url, *_a, **_k: DownloadResult(
         audio_path=market.request.wav, title=market.request.title, video_id=url.rsplit("/", 1)[-1],
         duration_seconds=30,

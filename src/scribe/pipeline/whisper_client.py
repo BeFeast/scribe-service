@@ -67,6 +67,41 @@ class SSHTransportError(WhisperError):
     """SSH or SCP lost its connection or exceeded its command timeout."""
 
 
+class VastHostFaultError(WhisperError):
+    """The rented GPU could not run the model (CUDA OOM, missing device, ...).
+
+    The remote command reached the host and failed inside CUDA, so the host
+    itself is unusable for this job (another tenant holds the VRAM, a broken
+    driver, ...). Treated like an SSH drop: blacklist the host and spend the
+    job's single rerun on a different offer instead of failing the job.
+    """
+
+
+# Remote stderr markers of a host-side GPU fault (case-insensitive).
+_HOST_FAULT_MARKERS = (
+    "cuda failed with error",
+    "cuda error",
+    "cuda out of memory",
+    "out of memory",
+    "no cuda-capable device",
+    "cudaerrornodevice",
+    "cublas_status",
+    "cudnn_status",
+    "nvidia-smi has failed",
+)
+
+# Outcomes that owe the job its single replacement rental.
+_RERUN_OUTCOMES = frozenset({"ssh_transport_error", "host_fault"})
+
+
+def _is_host_fault(exc: BaseException) -> bool:
+    if isinstance(exc, SSHTransportError) or not isinstance(exc, WhisperError):
+        return False
+    text = str(exc).lower()
+    stderr = text.split("stderr:", 1)[-1]
+    return any(marker in stderr for marker in _HOST_FAULT_MARKERS)
+
+
 class VastRateLimitedError(WhisperError):
     """Vast API kept returning HTTP 429 after the client's bounded retries.
 
@@ -142,6 +177,20 @@ class VastLedger:
             attempt.host_id for attempt in self.attempts
             if attempt.exclude_host and attempt.host_id is not None
         }
+
+
+@dataclass(frozen=True)
+class HostReputation:
+    """Cross-job view of Vast hosts built from recent attempts of all jobs.
+
+    ``excluded`` hosts are skipped outright (they failed repeatedly and
+    recently); ``deprioritized`` hosts are only tried after every clean offer.
+    The per-job ledger alone forgot a bad host as soon as a new job started,
+    so the cheapest flaky host was rented first by every job (2026-12-02).
+    """
+
+    excluded: frozenset[int] = frozenset()
+    deprioritized: frozenset[int] = frozenset()
 
 
 class VastAttemptStore(Protocol):
@@ -926,7 +975,7 @@ def _finish_market_rental(
     try:
         # Recovery must know a replacement is owed even if we exit just
         # after the destroy callback and before finalizing the event.
-        if outcome == "ssh_transport_error" and attempt_store is not None:
+        if outcome in _RERUN_OUTCOMES and attempt_store is not None:
             attempt_store.record(attempt)
     finally:
         try:
@@ -947,6 +996,58 @@ def _finish_market_rental(
     return destroyed
 
 
+def _load_host_reputation(attempt_store: VastAttemptStore | None) -> HostReputation:
+    loader = getattr(attempt_store, "host_reputation", None)
+    if loader is None:
+        return HostReputation()
+    try:
+        return loader()
+    except Exception as exc:  # reputation is an optimisation; never fail the job on it
+        print(f"Warning: Vast host reputation unavailable: {exc}", file=sys.stderr)
+        return HostReputation()
+
+
+def _select_offers_with_reputation(api_key: str, reputation: HostReputation) -> list[dict]:
+    kwargs = dict(
+        max_price=float(settings.vast_max_price_per_hour),
+        gpu_regex=settings.vast_gpu_regex,
+        min_cuda=float(settings.vast_min_cuda),
+    )
+    if not reputation.excluded:
+        offers = _select_offers(api_key, **kwargs)
+    else:
+        try:
+            offers = _select_offers(api_key, excluded_hosts=set(reputation.excluded), **kwargs)
+        except WhisperError:
+            offers = None
+    if offers is None:
+        # Every matching offer sits on a recently bad host: a flaky host beats
+        # no host, so fall back to the full market (still deprioritised).
+        print("Notice: all Vast offers are on recently failing hosts; ignoring cross-job exclusions", file=sys.stderr)
+        offers = _select_offers(api_key, **kwargs)
+    if reputation.excluded or reputation.deprioritized:
+        # Stable sort keeps the price/reliability order inside each group;
+        # excluded hosts only appear here on the full-market fallback.
+        offers = sorted(offers, key=lambda o: (
+            _offer_host_id(o) in reputation.excluded, _offer_host_id(o) in reputation.deprioritized,
+        ))
+    if reputation.excluded or reputation.deprioritized:
+        print(
+            f"Notice: Vast host reputation excluded={sorted(reputation.excluded)} "
+            f"deprioritized={sorted(reputation.deprioritized)}",
+            file=sys.stderr,
+        )
+    return offers
+
+
+def _offer_host_id(offer: dict) -> int | None:
+    try:
+        raw = offer.get("host_id")
+        return int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _rent_ready_instance(
     context: _TranscribeRunContext, api_key: str, key_path: Path, public_key: str,
     *, max_job_cost: float, market_deadline: float, ledger: VastLedger,
@@ -955,12 +1056,8 @@ def _rent_ready_instance(
 ) -> _ReadyInstance:
     ready_timeout = int(settings.vast_instance_ready_timeout)
     offer_attempts = max(1, int(settings.vast_offer_attempts))
-    offers = _select_offers(
-        api_key,
-        max_price=float(settings.vast_max_price_per_hour),
-        gpu_regex=settings.vast_gpu_regex,
-        min_cuda=float(settings.vast_min_cuda),
-    )
+    reputation = _load_host_reputation(attempt_store)
+    offers = _select_offers_with_reputation(api_key, reputation)
     last_err: Exception | None = None
     attempts = 0
     vanished = 0
@@ -1122,7 +1219,12 @@ def _transcribe_on_instance(
         )
         _ensure_budget(started, deadline, price, max_job_cost)
         remote_timeout = max(0.001, deadline - time.monotonic())
-        _run([*_ssh_base(host, port, key_path), cmd], timeout=remote_timeout)
+        try:
+            _run([*_ssh_base(host, port, key_path), cmd], timeout=remote_timeout)
+        except WhisperError as exc:
+            if _is_host_fault(exc):
+                raise VastHostFaultError(f"GPU fault on Vast host: {exc}") from exc
+            raise
         context.raise_if_cancelled()
         for remote_file, local_file in (
             ("/root/out/result.json", local_json), ("/root/out/transcript.md", local_md),
@@ -1199,8 +1301,8 @@ def _transcribe_impl(
         market_seconds -= max(0.0, (datetime.now(UTC) - original_start).total_seconds())
     market_deadline = min(context.deadline, time.monotonic() + market_seconds)
     max_job_cost = float(settings.vast_max_job_cost)
-    first_failure: SSHTransportError | None = None
-    if any(attempt.outcome == "ssh_transport_error" for attempt in ledger.attempts):
+    first_failure: WhisperError | None = None
+    if any(attempt.outcome in _RERUN_OUTCOMES for attempt in ledger.attempts):
         # The first drop was committed before shutdown, but there is no
         # reservation yet. The next rental is still the single replacement.
         first_failure = SSHTransportError("Vast SSH transport failed in the previous worker run")
@@ -1234,15 +1336,15 @@ def _transcribe_impl(
                 beam_size=beam_size,
             )
             outcome = "success"
-        except SSHTransportError as exc:
-            outcome = "ssh_transport_error"
+        except (SSHTransportError, VastHostFaultError) as exc:
+            outcome = "host_fault" if isinstance(exc, VastHostFaultError) else "ssh_transport_error"
             if number == 2:
                 raise
             first_failure = exc
         finally:
             destroyed = _finish_market_rental(
                 context, ledger, attempt_store, rental.attempt, rental.rental_started,
-                outcome=outcome, exclude_host=outcome == "ssh_transport_error",
+                outcome=outcome, exclude_host=outcome in _RERUN_OUTCOMES,
             )
         if outcome == "success":
             result.vast_cost = ledger.spent_usd

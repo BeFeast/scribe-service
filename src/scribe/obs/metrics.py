@@ -225,6 +225,14 @@ download_canary_last_success_timestamp = Gauge(
 )
 download_canary_last_success_timestamp.set(-1)
 
+ytdlp_version_age_days = Gauge(
+    "scribe_ytdlp_version_age_days",
+    "Age in days of the installed yt-dlp release (from its date-based version); "
+    "-1 until the canary loop samples it. YouTube player changes break releases "
+    "older than a few weeks, so alert when this grows past ~45.",
+)
+ytdlp_version_age_days.set(-1)
+
 download_canary_runs_total = Counter(
     "scribe_download_canary_runs_total",
     "yt-dlp download canary attempts, labelled by outcome (ok/fail).",

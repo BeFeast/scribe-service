@@ -1,0 +1,89 @@
+name: yt-dlp bump
+# YouTube rotates its player JS every few weeks and only a current yt-dlp (plus
+# its matching yt-dlp-ejs solver) can follow. A 3-month-old pin broke YouTube
+# downloads in late November 2026, so this job opens a bump PR every week when
+# PyPI has a newer stable yt-dlp that has been out for at least 3 days. CI runs
+# on the PR as usual; merge + release + deploy stay manual.
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    # Only the canonical tracker opens PRs; the publication mirror skips.
+    if: ${{ github.server_url != 'https://github.com' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Find a newer yt-dlp
+        id: ver
+        run: |
+          set -euo pipefail
+          current=$(sed -n 's/.*"yt-dlp\[default\]==\([0-9.]*\)".*/\1/p' pyproject.toml)
+          latest=$(python3 - <<'PY'
+          import datetime as dt, json, urllib.request
+          data = json.load(urllib.request.urlopen("https://pypi.org/pypi/yt-dlp/json", timeout=30))
+          cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=3)
+          best = None
+          for ver, files in data["releases"].items():
+              if not files or "dev" in ver or any(f.get("yanked") for f in files):
+                  continue
+              uploaded = dt.datetime.fromisoformat(files[0]["upload_time_iso_8601"].replace("Z", "+00:00"))
+              if uploaded > cutoff:
+                  continue
+              key = tuple(int(p) for p in ver.split("."))
+              if best is None or key > best[0]:
+                  best = (key, ver)
+          print(best[1] if best else "")
+          PY
+          )
+          echo "current=$current latest=$latest"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n1)" != "$current" ]; then
+            echo "bump=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "bump=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open bump PR
+        if: steps.ver.outputs.bump == 'true'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST: ${{ steps.ver.outputs.latest }}
+          CURRENT: ${{ steps.ver.outputs.current }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          branch="chore/yt-dlp-$LATEST"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            echo "branch $branch already exists; nothing to do"
+            exit 0
+          fi
+          sed -i "s/\"yt-dlp\[default\]==$CURRENT\"/\"yt-dlp[default]==$LATEST\"/" pyproject.toml
+          uv lock --upgrade-package yt-dlp
+          git config user.name "scribe-bot"
+          git config user.email "scribe-bot@users.noreply.localhost"
+          git checkout -b "$branch"
+          git add pyproject.toml uv.lock
+          git commit -m "chore(deps): bump yt-dlp $CURRENT -> $LATEST"
+          git push origin "$branch"
+          body="Weekly yt-dlp bump ($CURRENT -> $LATEST). After merge: release and deploy; release-deploy.sh runs the download canary."
+          payload=$(python3 -c 'import json,sys; print(json.dumps({"title": sys.argv[1], "head": sys.argv[2], "base": "main", "body": sys.argv[3]}))' \
+            "chore(deps): bump yt-dlp to $LATEST" "$branch" "$body")
+          curl -fsS -X POST -H "Authorization: token $TOKEN" -H "Content-Type: application/json" \
+            -d "$payload" "$API/pulls" > /dev/null
+          echo "opened PR for $branch"

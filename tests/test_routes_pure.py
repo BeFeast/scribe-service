@@ -176,3 +176,13 @@ def test_system_snapshot_formats_vast_spend_in_display_currency(monkeypatch):
     assert "₪0.27 ILS" in vast.value
     assert "$0.07" not in vast.value
 
+
+
+def test_ingest_url_rejects_app_store_links():
+    import pytest
+
+    from scribe.api.schemas import UrlValidationError, validate_ingest_url
+
+    with pytest.raises(UrlValidationError, match="App Store page"):
+        validate_ingest_url("https://apps.apple.com/il/app/one-zero/id1554109300")
+    assert validate_ingest_url("https://www.youtube.com/watch?v=2PfpYZjPAxM")

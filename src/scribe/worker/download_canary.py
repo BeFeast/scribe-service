@@ -14,6 +14,7 @@ import asyncio
 import logging
 import tempfile
 import time
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from scribe.alerts import send_admin_alert
@@ -22,6 +23,40 @@ from scribe.obs import metrics
 from scribe.pipeline.downloader import DownloadError, download_audio
 
 log = logging.getLogger("scribe.worker.download_canary")
+
+
+# Installed yt-dlp older than this gets a one-line admin alert per canary run.
+YTDLP_STALE_DAYS = 45
+
+
+def ytdlp_version_age_days(version: str | None = None, *, today: date | None = None) -> int | None:
+    """Days since the installed yt-dlp release (versions are ``YYYY.MM.DD[.N]``)."""
+    if version is None:
+        try:
+            from yt_dlp.version import __version__ as version
+        except Exception:  # noqa: BLE001 — yt-dlp missing is reported elsewhere
+            return None
+    try:
+        year, month, day = (int(part) for part in version.split(".")[:3])
+        released = date(year, month, day)
+    except (TypeError, ValueError):
+        return None
+    return ((today or datetime.now(UTC).date()) - released).days
+
+
+def check_ytdlp_freshness() -> int | None:
+    """Publish the yt-dlp age gauge; warn and alert when the pin is stale."""
+    age = ytdlp_version_age_days()
+    if age is None:
+        return None
+    metrics.ytdlp_version_age_days.set(age)
+    if age > YTDLP_STALE_DAYS:
+        log.warning("yt-dlp is stale", extra={"ytdlp_age_days": age})
+        send_admin_alert(
+            f"scribe: installed yt-dlp is {age} days old (>{YTDLP_STALE_DAYS}); "
+            "merge the weekly yt-dlp bump PR and redeploy before YouTube breaks downloads\n"
+        )
+    return age
 
 
 def run_download_canary(url: str | None = None) -> bool:
@@ -87,6 +122,7 @@ async def run_download_canary_loop() -> None:
         await asyncio.sleep(initial_delay)
     while True:
         try:
+            await asyncio.to_thread(check_ytdlp_freshness)
             await asyncio.to_thread(run_download_canary)
         except asyncio.CancelledError:
             raise

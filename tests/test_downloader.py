@@ -797,3 +797,54 @@ def test_download_audio_was_live_keeps_transient_retries(tmp_path, monkeypatch) 
 
     assert result.audio_path == media
     assert dl_kwargs and dl_kwargs[0].get("transient_retries") is True
+
+
+# --- 2026-12-02 failure-list fixes -----------------------------------------
+
+
+def test_unsupported_url_gets_a_plain_typed_error(monkeypatch, tmp_path):
+    from scribe.pipeline import downloader as d
+
+    stderr = (
+        "WARNING: [generic] Falling back on generic information extractor\n"
+        "ERROR: Unsupported URL: https://example.com/article\n"
+    )
+    assert d.classify_ytdlp_failure(stderr) == d.REASON_UNSUPPORTED_URL
+    monkeypatch.setattr(
+        d, "_invoke_ytdlp", lambda args, deadline: subprocess.CompletedProcess(args, 1, "", stderr)
+    )
+    with pytest.raises(d.DownloadError) as exc:
+        d.download_audio("https://example.com/article", tmp_path, timeout_seconds=0)
+    assert exc.value.reason == d.REASON_UNSUPPORTED_URL
+    assert "not point to a video or audio" in str(exc.value)
+    assert "WARNING" not in str(exc.value)
+
+
+def test_app_store_link_is_rejected_before_ytdlp(monkeypatch, tmp_path):
+    from scribe.pipeline import downloader as d
+
+    def boom(*_a, **_k):
+        raise AssertionError("yt-dlp must not run for a known non-media host")
+
+    monkeypatch.setattr(d, "_invoke_ytdlp", boom)
+    with pytest.raises(d.DownloadError) as exc:
+        d.download_audio("https://apps.apple.com/il/app/one-zero/id1554109300", tmp_path)
+    assert exc.value.reason == d.REASON_UNSUPPORTED_URL
+    assert "App Store" in str(exc.value)
+
+
+def test_n_challenge_failure_is_classified_as_outdated_extractor():
+    from scribe.pipeline import downloader as d
+
+    stderr = (
+        "WARNING: [youtube] R_HufH0Gfb4: n challenge solving failed: Some formats may be missing.\n"
+        "WARNING: Only images are available for download. use --list-formats to see them\n"
+        "ERROR: [youtube] R_HufH0Gfb4: Requested format is not available.\n"
+    )
+    assert d.classify_ytdlp_failure(stderr) == d.REASON_EXTRACTOR_OUTDATED
+
+
+def test_base_args_suppress_the_update_nag():
+    from scribe.pipeline import downloader as d
+
+    assert "--no-update" in d._base_args("deno")

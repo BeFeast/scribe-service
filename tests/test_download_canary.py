@@ -103,3 +103,13 @@ def test_run_download_canary_skips_empty_url(monkeypatch):
         alert.assert_not_called()
     # Status stays at -1 (never-run) when there is no url to probe.
     assert _gauge(metrics.download_canary_status) == -1
+
+
+def test_ytdlp_version_age_days_parses_date_versions():
+    from datetime import date
+
+    from scribe.worker.download_canary import ytdlp_version_age_days
+
+    assert ytdlp_version_age_days("2026.08.19", today=date(2026, 12, 2)) == 105
+    assert ytdlp_version_age_days("2026.11.23.1", today=date(2026, 12, 2)) == 9
+    assert ytdlp_version_age_days("nightly", today=date(2026, 12, 2)) is None

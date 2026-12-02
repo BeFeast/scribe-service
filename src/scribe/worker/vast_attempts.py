@@ -9,10 +9,52 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from scribe.db.models import Job, JobStageEvent, JobStatus
-from scribe.pipeline.whisper_client import VastAttempt, VastLedger
+from scribe.pipeline.whisper_client import HostReputation, VastAttempt, VastLedger
 
 _RETRY_RESERVED = "vast_rerun_reserved"
 _ATTEMPT_PREFIX = "vast_attempt_"
+
+# Cross-job Vast host reputation windows. A host whose last two scored
+# rentals inside the exclude window both failed is skipped; any failure
+# inside the deprioritize window moves the host behind every clean offer.
+HOST_EXCLUDE_WINDOW = timedelta(hours=72)
+HOST_DEPRIORITIZE_WINDOW = timedelta(days=7)
+
+
+def compute_host_reputation(
+    attempts: list[tuple[datetime, dict]], *, now: datetime | None = None,
+) -> HostReputation:
+    """Score hosts from ``(started_at, details)`` rows of ``vast_attempt_*`` events.
+
+    A rental is *bad* when it blacklisted its host for the job
+    (``exclude_host``: startup failure, SSH drop, GPU fault, watchdog kill)
+    and *good* when it transcribed successfully; anything else (budget cap,
+    still running) says nothing about the host and is ignored.
+    """
+    now = now or datetime.now(UTC)
+    scored: dict[int, list[tuple[datetime, bool]]] = {}
+    for started_at, details in attempts:
+        host = details.get("host_id")
+        if host is None:
+            continue
+        if details.get("outcome") == "success":
+            bad = False
+        elif details.get("exclude_host"):
+            bad = True
+        else:
+            continue
+        scored.setdefault(int(host), []).append((started_at, bad))
+
+    excluded: set[int] = set()
+    deprioritized: set[int] = set()
+    for host, rows in scored.items():
+        rows.sort(key=lambda row: row[0])
+        recent = [bad for started, bad in rows if now - started <= HOST_EXCLUDE_WINDOW]
+        if len(recent) >= 2 and recent[-1] and recent[-2]:
+            excluded.add(host)
+        elif any(bad for started, bad in rows if now - started <= HOST_DEPRIORITIZE_WINDOW):
+            deprioritized.add(host)
+    return HostReputation(excluded=frozenset(excluded), deprioritized=frozenset(deprioritized))
 
 
 def _attempt_event(session: Session, job_id: int, instance_id: int) -> JobStageEvent | None:
@@ -53,6 +95,18 @@ class JobVastAttempts:
                         started_at=event.started_at, finished_at=event.finished_at, **event.details,
                     ))
             return ledger
+
+    def host_reputation(self) -> HostReputation:
+        """Reputation of Vast hosts across every job's recent rentals."""
+        since = datetime.now(UTC) - HOST_DEPRIORITIZE_WINDOW
+        with self.session_factory() as session:
+            rows = session.execute(
+                select(JobStageEvent.started_at, JobStageEvent.details).where(
+                    JobStageEvent.stage.startswith(_ATTEMPT_PREFIX, autoescape=True),
+                    JobStageEvent.started_at >= since,
+                )
+            ).all()
+        return compute_host_reputation([(row.started_at, row.details or {}) for row in rows])
 
     def reserve_retry(self, label: str, offer_id: int, host_id: int | None, hourly_usd: float) -> bool:
         now = datetime.now(UTC)

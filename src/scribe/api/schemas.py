@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, AwareDatetime, BaseModel, Field, field_validator
 
+from scribe.pipeline.non_media import non_media_reason
+
 # Per-job YouTube cookies blob ceiling. A real Netscape cookies.txt for
 # youtube.com sits around 8–20 KB; 256 KB is a generous cap that still
 # blocks accidental log-file uploads. Kept here (not in settings) because
@@ -57,6 +59,9 @@ def validate_ingest_url(url: str) -> str:
         )
     if not parts.netloc:
         raise UrlValidationError("url must include a host")
+    non_media = non_media_reason(candidate)
+    if non_media is not None:
+        raise UrlValidationError(non_media)
     return candidate
 
 

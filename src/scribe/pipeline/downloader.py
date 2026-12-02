@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scribe.config import settings
+from scribe.pipeline.non_media import non_media_reason
 from scribe.pipeline.titles import normalize_title
 
 # Player-client selection is deliberately left to yt-dlp's defaults. The
@@ -86,6 +87,18 @@ UNAVAILABLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# yt-dlp has no extractor for the page and the generic one found no media
+# (an app-store listing, an article without embedded video, ...). Terminal.
+UNSUPPORTED_URL_RE = re.compile(r"ERROR: Unsupported URL", re.IGNORECASE)
+# YouTube rotated its player JS and the EJS challenge solver shipped with the
+# installed yt-dlp cannot solve the `n` challenge, so only storyboard images
+# are left (jobs 906-915, player b485e332, 2026-11-24..28). Fixed only by a
+# yt-dlp/yt-dlp-ejs upgrade, never by a retry.
+EXTRACTOR_OUTDATED_RE = re.compile(
+    r"n challenge solving failed|challenge solver script distribution|Only images are available for download",
+    re.IGNORECASE,
+)
+
 # Retry budget for the bot-wall path: MAX_TRIES attempts with sleeps *between*
 # them, so three backoff intervals fire — 8s → 16s → 32s (±25% jitter), each
 # clamped to MAX_BACKOFF_SECONDS. MAX_TOTAL_BACKOFF_SECONDS is a defensive
@@ -124,6 +137,18 @@ REASON_TOO_LARGE = "too_large"
 REASON_STREAM_LIVE = "stream_live"
 REASON_STREAM_UPCOMING = "stream_upcoming"
 REASON_POST_LIVE_PROCESSING = "post_live_processing"
+# Not a media page yt-dlp can extract (app store, plain article, ...).
+REASON_UNSUPPORTED_URL = "unsupported_url"
+# YouTube player change the installed yt-dlp cannot follow — needs an upgrade.
+REASON_EXTRACTOR_OUTDATED = "extractor_outdated"
+
+_UNSUPPORTED_URL_MESSAGE = (
+    "this link does not point to a video or audio Scribe can download (unsupported URL)"
+)
+_EXTRACTOR_OUTDATED_MESSAGE = (
+    "YouTube changed its player and the installed yt-dlp cannot read it yet"
+    " — the service needs a yt-dlp update"
+)
 
 # Failure classes the _run_ytdlp loop retries with backoff; everything else
 # bails on the first attempt.
@@ -174,12 +199,16 @@ def classify_ytdlp_failure(stderr: str) -> str:
         return REASON_TOO_LARGE
     if UNAVAILABLE_RE.search(text):
         return REASON_UNAVAILABLE
+    if UNSUPPORTED_URL_RE.search(text):
+        return REASON_UNSUPPORTED_URL
     if NEEDS_COOKIES_RE.search(text):
         return REASON_NEEDS_COOKIES
     if BOTWALL_RE.search(text):
         return REASON_BOTWALL_TRANSIENT
     if MEDIA_403_RE.search(text):
         return REASON_MEDIA_403_TRANSIENT
+    if EXTRACTOR_OUTDATED_RE.search(text):
+        return REASON_EXTRACTOR_OUTDATED
     return REASON_OTHER
 
 
@@ -284,6 +313,9 @@ def _base_args(deno_path: str, pot_base_url: str | None = None) -> list[str]:
     args = [
         "yt-dlp",
         "--no-playlist",
+        # Freshness is tracked by the version-age gauge and the weekly bump
+        # workflow; the 90-day nag only buried the real error in job.error.
+        "--no-update",
         "--remote-components", "ejs:github",
         "--js-runtimes", f"deno:{deno_path}",
         "--sleep-requests", "1",
@@ -411,6 +443,11 @@ def _run_ytdlp(
     assert last is not None
     detail = (last.stderr or last.stdout or "")[-2000:]
     reason = classify_ytdlp_failure(last.stderr or "")
+    if reason == REASON_UNSUPPORTED_URL:
+        raise DownloadError(_UNSUPPORTED_URL_MESSAGE, reason=reason)
+    if reason == REASON_EXTRACTOR_OUTDATED:
+        detail = detail[-600:]
+        raise DownloadError(f"{_EXTRACTOR_OUTDATED_MESSAGE}:\n{detail}", reason=reason)
     raise DownloadError(
         f"video extraction failed (yt-dlp rc={last.returncode}, reason={reason}):\n{detail}",
         reason=reason,
@@ -484,6 +521,9 @@ def download_audio(
     (tests/canary only). An oversize abort surfaces as
     ``DownloadError(reason=too_large)`` with an actionable message.
     """
+    non_media = non_media_reason(url)
+    if non_media is not None:
+        raise DownloadError(non_media, reason=REASON_UNSUPPORTED_URL)
     dest_dir.mkdir(parents=True, exist_ok=True)
     if timeout_seconds is None:
         timeout_seconds = float(settings.download_timeout_s)
