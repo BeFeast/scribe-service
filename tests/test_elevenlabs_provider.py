@@ -167,8 +167,9 @@ def test_defaults() -> None:
     assert s.elevenlabs_api_key == ""
     assert s.elevenlabs_model == "scribe_v3"
     assert s.elevenlabs_diarize is True
-    assert 0 < s.elevenlabs_monthly_credit_cap < 121_000
-    assert s.elevenlabs_account_reserve_credits > 0
+    assert s.elevenlabs_monthly_credit_cap_fraction == pytest.approx(0.80)
+    assert s.elevenlabs_monthly_credit_cap == 0
+    assert s.elevenlabs_account_reserve_fraction == pytest.approx(0.10)
     assert s.elevenlabs_alert_remaining_fraction == pytest.approx(0.20)
 
 
@@ -240,8 +241,8 @@ def test_monthly_cap_refusal_skips_without_upload(monkeypatch, tmp_path) -> None
         ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
     assert exc.value.reason == "elevenlabs_monthly_cap"
     assert budget.calls[0]["period_start"] == datetime(2026, 11, 22, 10, 28, 53, tzinfo=UTC)
-    assert budget.calls[0]["available"] == 106_000 - 12_000
-    assert budget.calls[0]["monthly_cap"] == 100_000
+    assert budget.calls[0]["available"] == 106_000 - 12_100
+    assert budget.calls[0]["monthly_cap"] == 96_800
     assert not any(c[0] == "POST" for c in calls)
 
 
@@ -272,9 +273,9 @@ def test_ledger_failure_skips_paid_call(monkeypatch, tmp_path) -> None:
 
 
 def test_concurrent_reservations_share_headroom(monkeypatch, tmp_path) -> None:
-    # 12 050 left: one 37-credit job fits above the 12 000 reserve, a second
+    # 12 150 left: one 37-credit job fits above the 12 100 reserve, a second
     # in-flight one does not.
-    _install(monkeypatch, sub=_Resp(200, _sub(used=121_000 - 12_050)))
+    _install(monkeypatch, sub=_Resp(200, _sub(used=121_000 - 12_150)))
     budget = _Budget()
     provider = ElevenLabsTranscribeProvider(_settings(), budget=budget)
     sub = provider.fetch_subscription()
@@ -557,3 +558,29 @@ def test_reservation_and_settlement_round_each_slice(monkeypatch, tmp_path) -> N
     assert result.credits == 35
     assert budget.settled == {1: 35}
     assert budget.calls[0]["estimate"] == 9 * 3 + 8 + 4
+
+
+@pytest.mark.parametrize(
+    ("limit", "overrides", "cap", "reserve"),
+    [
+        (121_000, {}, 96_800, 12_100),          # Creator
+        (600_000, {}, 480_000, 60_000),         # Pro: no config change needed
+        (600_000, {"elevenlabs_monthly_credit_cap": 150_000}, 150_000, 60_000),
+        (121_000, {"elevenlabs_account_reserve_credits": 20_000}, 96_800, 20_000),
+        (600_000, {"elevenlabs_monthly_credit_cap_fraction": 0.5,
+                   "elevenlabs_account_reserve_fraction": 0.2}, 300_000, 120_000),
+    ],
+)
+def test_guards_scale_with_plan_limit(limit, overrides, cap, reserve) -> None:
+    sub = ElevenLabsSubscription(used=0, limit=limit, resets_at=None)
+    s = _settings(**overrides)
+    assert sub.monthly_cap(s) == cap
+    assert sub.account_reserve(s) == reserve
+
+
+def test_pro_plan_limit_flows_into_reservation(monkeypatch, tmp_path) -> None:
+    _install(monkeypatch, sub=_Resp(200, _sub(used=100_000, limit=600_000)))
+    budget = _Budget()
+    ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
+    assert budget.calls[0]["monthly_cap"] == 480_000
+    assert budget.calls[0]["available"] == 500_000 - 60_000

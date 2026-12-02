@@ -317,16 +317,21 @@ class Settings(BaseSettings):
     # ElevenLabs Speech-to-Text ("elevenlabs" provider). Same opt-in contract
     # as the hosted Whisper providers: no key → unavailable. Billing is in
     # account credits (~18.4 credits per audio minute for scribe_v3); the key is
-    # shared with dictation clients, so two guards keep Scribe from draining
-    # the account:
-    #   * elevenlabs_monthly_credit_cap — Scribe's own credits per billing
-    #     period (sum of transcripts.transcribe_credits since the last reset);
-    #   * elevenlabs_account_reserve_credits — account credits that must stay
-    #     free after the job (dictation's share).
-    # Either guard routes the job to the next provider in the chain (usage
-    # limit), it never fails the job by itself. An admin alert fires once per
-    # billing period when the account's remaining credits fall below
-    # elevenlabs_alert_remaining_fraction of the limit.
+    # shared with dictation and other ElevenLabs use (TTS), so two guards keep
+    # Scribe from draining the account. Both scale with the plan: the limit is
+    # read from GET /v1/user/subscription (`character_limit`), so a plan change
+    # (Creator 121k → Pro 600k) needs no code or config change:
+    #   * monthly cap — Scribe's own credits per billing period (credit
+    #     ledger) may not exceed elevenlabs_monthly_credit_cap_fraction × limit;
+    #     elevenlabs_monthly_credit_cap > 0 adds an absolute ceiling on top;
+    #   * account reserve — max(elevenlabs_account_reserve_fraction × limit,
+    #     elevenlabs_account_reserve_credits) must stay free after the job.
+    # Either guard routes the job to the next provider in the chain, it never
+    # fails the job by itself. An admin alert fires once per billing period
+    # when the account's remaining credits fall below
+    # elevenlabs_alert_remaining_fraction of the limit. Scribe's spend is
+    # separable from other use: model `scribe_v3` (batch; dictation uses
+    # `scribe_v3_live`) and the `elevenlabs_credit_ledger` table.
     elevenlabs_api_key: str = ""
     elevenlabs_base_url: str = "https://api.elevenlabs.io"
     elevenlabs_model: str = "scribe_v3"
@@ -343,8 +348,10 @@ class Settings(BaseSettings):
     elevenlabs_credits_per_minute: float = 18.4
     # Creator plan: $22 for 121 000 credits.
     elevenlabs_usd_per_credit: float = 22.0 / 121_000
-    elevenlabs_monthly_credit_cap: int = 100_000
-    elevenlabs_account_reserve_credits: int = 12_000
+    elevenlabs_monthly_credit_cap_fraction: float = 0.80
+    elevenlabs_monthly_credit_cap: int = 0
+    elevenlabs_account_reserve_fraction: float = 0.10
+    elevenlabs_account_reserve_credits: int = 0
     elevenlabs_alert_remaining_fraction: float = 0.20
 
     # Opus bitrate for audio re-encoded to fit a hosted upload limit. 32 kbps

@@ -793,6 +793,18 @@ class ElevenLabsSubscription:
     def remaining(self) -> int:
         return max(0, self.limit - self.used)
 
+    def monthly_cap(self, settings_obj: Settings) -> int:
+        """Scribe's credit ceiling for this period: a share of the plan limit,
+        optionally capped by an absolute value (0 = no absolute ceiling)."""
+        cap = int(self.limit * max(0.0, float(settings_obj.elevenlabs_monthly_credit_cap_fraction)))
+        absolute = int(settings_obj.elevenlabs_monthly_credit_cap)
+        return min(cap, absolute) if absolute > 0 else cap
+
+    def account_reserve(self, settings_obj: Settings) -> int:
+        """Credits that must stay free for other ElevenLabs use (dictation, TTS)."""
+        share = int(self.limit * max(0.0, float(settings_obj.elevenlabs_account_reserve_fraction)))
+        return max(share, int(settings_obj.elevenlabs_account_reserve_credits))
+
     @property
     def period_start(self) -> datetime:
         """Start of the current billing period: one month before the reset
@@ -917,7 +929,7 @@ class ElevenLabsTranscribeProvider:
         message = (
             f"Scribe: ElevenLabs credits low — {sub.remaining} of {sub.limit} left "
             f"({sub.remaining / sub.limit:.0%}), resets {resets}. Shared with dictation; "
-            f"Scribe stops using ElevenLabs below {self._settings.elevenlabs_account_reserve_credits} "
+            f"Scribe stops using ElevenLabs below {sub.account_reserve(self._settings)} "
             "and falls back to Groq/Vast."
         )
         log.warning("scribe.transcribe.elevenlabs_credits_low", extra={
@@ -938,7 +950,7 @@ class ElevenLabsTranscribeProvider:
         provider and the breaker is left alone.
         """
         s = self._settings
-        reserve = int(s.elevenlabs_account_reserve_credits)
+        reserve = sub.account_reserve(s)
         available = sub.remaining - reserve
         if self._budget is None:
             if estimate > available:
@@ -955,7 +967,7 @@ class ElevenLabsTranscribeProvider:
             return self._budget.reserve(
                 estimate=estimate,
                 period_start=sub.period_start,
-                monthly_cap=int(s.elevenlabs_monthly_credit_cap),
+                monthly_cap=sub.monthly_cap(s),
                 available=lambda: self.fetch_subscription().remaining - reserve,
             )
         except TranscribeProviderSkippedError as exc:
