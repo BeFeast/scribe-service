@@ -259,8 +259,8 @@ class Settings(BaseSettings):
     vast_monthly_cap_usd: float = 15.0
 
     # Transcription provider chain (see scribe.pipeline.transcribe_providers).
-    # Vast.ai GPU whisper is the primary; optional fallbacks ("openai" hosted
-    # API, "local-whisper" CPU faster-whisper) are opt-in, cost-capped, and
+    # Vast.ai GPU whisper is the primary; optional fallbacks ("groq" / "openai"
+    # hosted APIs, "local-whisper" CPU faster-whisper) are opt-in, cost-capped, and
     # tried in order when an earlier provider fails. Default is "vast" only —
     # behaviour is unchanged until an operator adds a fallback.
     #
@@ -298,6 +298,25 @@ class Settings(BaseSettings):
     openai_transcribe_timeout_secs: int = 600
     openai_transcribe_cost_per_minute_usd: float = 0.006
     openai_transcribe_max_job_cost_usd: float = 0.50
+    # Per-request upload limit (OpenAI: 25 MB). Larger audio is re-encoded to
+    # Opus and, if still too big, split into slices before the upload.
+    openai_transcribe_max_upload_mb: float = 24.0
+
+    # Groq hosted whisper-large-v3-turbo fallback ("groq" provider), via
+    # Groq's OpenAI-compatible endpoint. Same opt-in / cost-cap contract as
+    # "openai": no key → unavailable. The free tier caps uploads at 25 MB per
+    # request and audio at ~2 h/hour and 8 h/day; paid is $0.04/audio-hour.
+    groq_transcribe_api_key: str = ""
+    groq_transcribe_base_url: str = "https://api.groq.com/openai/v1"
+    groq_transcribe_model: str = "whisper-large-v3-turbo"
+    groq_transcribe_timeout_secs: int = 300
+    groq_transcribe_cost_per_minute_usd: float = 0.04 / 60
+    groq_transcribe_max_job_cost_usd: float = 0.50
+    groq_transcribe_max_upload_mb: float = 24.0
+
+    # Opus bitrate for audio re-encoded to fit a hosted upload limit. 32 kbps
+    # mono speech is ~0.24 MB/min, transparent for Whisper (16 kHz input).
+    hosted_transcribe_bitrate_kbps: int = 32
 
     # Local CPU faster-whisper fallback ("local-whisper" provider). Slow but
     # always available — no GPU, no network. faster-whisper is an optional

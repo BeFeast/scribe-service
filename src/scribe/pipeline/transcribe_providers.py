@@ -13,18 +13,23 @@ Vast offers fail repeatedly (an outage, a thin market, driver mismatches) the
 breaker trips and the chain skips Vast for the cooldown window, serving jobs
 from the configured fallback instead. Fallbacks are opt-in and cost-capped:
 
-  * `openai`        — hosted Whisper API. Billed per minute; a per-job estimate
-                      is checked against a cap before the upload, and spend is
-                      surfaced on its own metric line.
+  * `groq`          — Groq hosted whisper-large-v3-turbo (OpenAI-compatible).
+  * `openai`        — hosted Whisper API. Both hosted providers are billed per
+                      minute; a per-job estimate is checked against a cap
+                      before the upload, spend is surfaced on its own metric
+                      line, and audio over the upload limit is compressed to
+                      Opus / split into slices first.
   * `local-whisper` — CPU `faster-whisper`. Slow but always available; needs no
                       GPU and no network. The dependency is optional — if it is
                       not importable the provider reports unavailable and the
                       chain advances.
 
 The wall-clock guard `TranscribeTimeoutError` (the whole-job budget inside
-`whisper_client.transcribe`) is *not* a fallthrough signal: a job that already
-burned its entire transcription budget should fail rather than start an even
-slower provider, so that exception propagates out of the chain unchanged.
+`whisper_client.transcribe`) is *not* a general fallthrough signal: a job that
+already burned its entire transcription budget should fail rather than start
+an even slower provider. Only providers marked `fallback_after_timeout` (the
+hosted APIs, which answer in seconds) are still tried after it; with none of
+them left in the chain the exception propagates unchanged.
 
 Breaker state is in-process; a container restart resets every provider to
 `closed`, matching the summary chain's documented contract.
@@ -41,7 +46,7 @@ import httpx
 from scribe.config import Settings
 from scribe.config import settings as default_settings
 from scribe.obs import metrics
-from scribe.pipeline import whisper_client
+from scribe.pipeline import ffmpeg, whisper_client
 from scribe.pipeline.summary_providers import CircuitBreaker
 from scribe.pipeline.whisper_client import (
     TranscribeResult,
@@ -52,6 +57,7 @@ from scribe.pipeline.whisper_client import (
 
 __all__ = [
     "CircuitBreaker",
+    "GroqTranscribeProvider",
     "LocalWhisperProvider",
     "OpenAITranscribeProvider",
     "PROVIDER_REGISTRY",
@@ -224,8 +230,13 @@ def transcribe_with_chain(
     last_error: TranscribeProviderError | None = None
     had_fallback = False
 
-    for provider in providers:
+    timed_out: TranscribeTimeoutError | None = None
+
+    for index, provider in enumerate(providers):
         name = getattr(provider, "name", type(provider).__name__)
+        if timed_out is not None and not getattr(provider, "fallback_after_timeout", False):
+            local_attempts.append((name, "skipped_after_timeout"))
+            continue
         breaker = get_breaker(name)
         mode = breaker.acquire()
         _publish_state(breaker)
@@ -244,6 +255,27 @@ def transcribe_with_chain(
 
         try:
             result = provider.transcribe(request)
+        except TranscribeTimeoutError as exc:
+            # The whole-job wall-clock budget is gone. Only a fast hosted
+            # provider (`fallback_after_timeout`) may still serve the job;
+            # with none left in the chain the timeout stays a hard failure.
+            remaining = providers[index + 1:]
+            if not any(getattr(p, "fallback_after_timeout", False) for p in remaining):
+                raise
+            metrics.transcribe_provider_calls_total.labels(
+                provider=name, result="timeout"
+            ).inc()
+            breaker.record("timeout", mode=mode)
+            _publish_state(breaker)
+            log.warning(
+                "scribe.transcribe.provider_fallback",
+                extra={"provider": name, "outcome": "timeout", "reason": "wallclock",
+                       "details": str(exc)},
+            )
+            local_attempts.append((name, f"timeout: {exc}"))
+            timed_out = exc
+            had_fallback = True
+            continue
         except TranscribeProviderError as exc:
             outcome = _classify_error(exc)
             metrics.transcribe_provider_calls_total.labels(
@@ -282,6 +314,8 @@ def transcribe_with_chain(
         return result
 
     metrics.transcribe_chain_outcome_total.labels(outcome="all_failed").inc()
+    if last_error is None and timed_out is not None:
+        raise timed_out
     if last_error is None:
         details = "all providers skipped (tripped)"
     else:
@@ -393,117 +427,211 @@ class VastProvider:
             ) from exc
 
 
-class OpenAITranscribeProvider:
-    """Hosted OpenAI Whisper API fallback.
+# Whisper's language names (as returned by OpenAI-compatible APIs such as
+# Groq, which report `"language": "English"`) → ISO 639-1 codes, so a hosted
+# fallback stores the same `lang` value as the Vast path (`en`, `ru`, `he`).
+_WHISPER_LANGUAGE_CODES: dict[str, str] = {
+    "english": "en", "chinese": "zh", "german": "de", "spanish": "es",
+    "russian": "ru", "korean": "ko", "french": "fr", "japanese": "ja",
+    "portuguese": "pt", "turkish": "tr", "polish": "pl", "catalan": "ca",
+    "dutch": "nl", "arabic": "ar", "swedish": "sv", "italian": "it",
+    "indonesian": "id", "hindi": "hi", "finnish": "fi", "vietnamese": "vi",
+    "hebrew": "he", "ukrainian": "uk", "greek": "el", "malay": "ms",
+    "czech": "cs", "romanian": "ro", "danish": "da", "hungarian": "hu",
+    "tamil": "ta", "norwegian": "no", "thai": "th", "urdu": "ur",
+    "croatian": "hr", "bulgarian": "bg", "lithuanian": "lt", "latin": "la",
+    "maori": "mi", "malayalam": "ml", "welsh": "cy", "slovak": "sk",
+    "telugu": "te", "persian": "fa", "latvian": "lv", "bengali": "bn",
+    "serbian": "sr", "azerbaijani": "az", "slovenian": "sl", "kannada": "kn",
+    "estonian": "et", "macedonian": "mk", "breton": "br", "basque": "eu",
+    "icelandic": "is", "armenian": "hy", "nepali": "ne", "mongolian": "mn",
+    "bosnian": "bs", "kazakh": "kk", "albanian": "sq", "swahili": "sw",
+    "galician": "gl", "marathi": "mr", "punjabi": "pa", "sinhala": "si",
+    "khmer": "km", "shona": "sn", "yoruba": "yo", "somali": "so",
+    "afrikaans": "af", "occitan": "oc", "georgian": "ka", "belarusian": "be",
+    "tajik": "tg", "sindhi": "sd", "gujarati": "gu", "amharic": "am",
+    "yiddish": "yi", "lao": "lo", "uzbek": "uz", "faroese": "fo",
+    "haitian creole": "ht", "pashto": "ps", "turkmen": "tk", "nynorsk": "nn",
+    "maltese": "mt", "sanskrit": "sa", "luxembourgish": "lb", "myanmar": "my",
+    "tibetan": "bo", "tagalog": "tl", "malagasy": "mg", "assamese": "as",
+    "tatar": "tt", "hawaiian": "haw", "lingala": "ln", "hausa": "ha",
+    "bashkir": "ba", "javanese": "jw", "sundanese": "su", "cantonese": "yue",
+}
 
-    POSTs the wav to `${base_url}/audio/transcriptions` with bearer auth and
+
+def _normalize_language(raw: object) -> str:
+    value = str(raw or "").strip().lower()
+    if not value:
+        return "unknown"
+    return _WHISPER_LANGUAGE_CODES.get(value, value)
+
+
+@dataclass(frozen=True)
+class _HostedConfig:
+    api_key: str
+    base_url: str
+    model: str
+    timeout_secs: int
+    cost_per_minute_usd: float
+    max_job_cost_usd: float
+    max_upload_bytes: int
+    bitrate_kbps: int
+    key_env: str
+    source_label: str
+
+
+class _HostedWhisperProvider:
+    """OpenAI-compatible `/audio/transcriptions` provider (base class).
+
+    POSTs audio to `${base_url}/audio/transcriptions` with bearer auth and
     `response_format=verbose_json`. Opt-in: an empty api key reports
     unavailable. Cost-capped: when a duration hint is present the per-job
     estimate (duration minutes × cost/minute) is checked against the cap
     before upload, and the realised estimate is surfaced via
-    `transcribe_provider_spend_usd_total{provider="openai"}`.
+    `transcribe_provider_spend_usd_total{provider=<name>}`.
+
+    The 16 kHz mono wav is ~1.9 MB/min, so audio over the per-request upload
+    limit is re-encoded to Opus and, if still too large, split into
+    contiguous slices (`ffmpeg.prepare_upload_chunks`); slice transcripts are
+    joined in order.
 
     429 → usage_limit; 5xx → unavailable; httpx timeout → timeout; cost-cap
     rejection → generic error (advances the chain without tripping the
     breaker, since it is a per-job budget decision, not an outage).
+
+    `fallback_after_timeout`: a hosted API answers in seconds, so the chain
+    may still try it after an earlier provider (Vast) burned the job's whole
+    wall-clock budget.
     """
 
-    name = "openai"
+    name = "hosted"
+    fallback_after_timeout = True
 
     def __init__(self, settings_obj: Settings | None = None) -> None:
         self._settings = settings_obj or default_settings
+
+    def _config(self) -> _HostedConfig:  # pragma: no cover - abstract
+        raise NotImplementedError
 
     def _estimate_cost(self, duration_seconds: float | None) -> float | None:
         if duration_seconds is None or duration_seconds <= 0:
             return None
         minutes = duration_seconds / 60.0
-        return minutes * float(self._settings.openai_transcribe_cost_per_minute_usd)
+        return minutes * float(self._config().cost_per_minute_usd)
+
+    def _post(self, cfg: _HostedConfig, chunk: ffmpeg.UploadChunk, language: str) -> dict[str, Any]:
+        url = f"{cfg.base_url.rstrip('/')}/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {cfg.api_key}"}
+        data: dict[str, str] = {"model": cfg.model, "response_format": "verbose_json"}
+        if language and language != "auto":
+            data["language"] = language
+        try:
+            files = {"file": (chunk.path.name, chunk.path.read_bytes(), chunk.content_type)}
+            resp = httpx.post(
+                url, headers=headers, data=data, files=files, timeout=cfg.timeout_secs
+            )
+        except httpx.TimeoutException as exc:
+            raise TranscribeProviderTimeoutError(
+                reason="timeout",
+                details=f"{self.name} transcribe timed out after {cfg.timeout_secs}s",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise TranscribeProviderUnavailableError(
+                reason=f"{self.name}_transport_error", details=str(exc)
+            ) from exc
+
+        if resp.status_code == 429:
+            raise TranscribeProviderUsageLimitError(
+                reason=f"{self.name}_usage_limit", details=resp.text[:400]
+            )
+        if 500 <= resp.status_code < 600:
+            raise TranscribeProviderUnavailableError(
+                reason=f"{self.name}_5xx", details=f"{resp.status_code}: {resp.text[:400]}"
+            )
+        if resp.status_code >= 400:
+            raise TranscribeProviderError(
+                reason=f"{self.name}_http_error",
+                details=f"{resp.status_code}: {resp.text[:400]}",
+            )
+        try:
+            payload: dict[str, Any] = resp.json()
+        except ValueError as exc:
+            raise TranscribeProviderError(
+                reason=f"{self.name}_bad_response", details=f"non-JSON body: {exc}"
+            ) from exc
+        return payload
 
     def transcribe(self, request: TranscribeRequest) -> TranscribeResult:
-        s = self._settings
-        if not s.openai_transcribe_api_key.strip():
+        cfg = self._config()
+        if not cfg.api_key.strip():
             raise TranscribeProviderUnavailableError(
-                reason="openai_no_api_key",
-                details="SCRIBE_OPENAI_TRANSCRIBE_API_KEY not configured",
+                reason=f"{self.name}_no_api_key",
+                details=f"{cfg.key_env} not configured",
             )
 
-        cap = float(s.openai_transcribe_max_job_cost_usd)
+        cap = float(cfg.max_job_cost_usd)
         estimate = self._estimate_cost(request.duration_seconds)
         if estimate is not None and cap > 0 and estimate > cap:
             raise TranscribeProviderError(
-                reason="openai_cost_cap",
+                reason=f"{self.name}_cost_cap",
                 details=(
                     f"estimated ${estimate:.4f} for {request.duration_seconds}s "
                     f"exceeds per-job cap ${cap:.2f}"
                 ),
             )
 
-        url = f"{s.openai_transcribe_base_url.rstrip('/')}/audio/transcriptions"
-        headers = {"Authorization": f"Bearer {s.openai_transcribe_api_key}"}
-        data: dict[str, str] = {
-            "model": s.openai_transcribe_model,
-            "response_format": "verbose_json",
-        }
-        if request.language and request.language != "auto":
-            data["language"] = request.language
         try:
-            files = {"file": (request.wav.name, request.wav.read_bytes(), "audio/wav")}
-            resp = httpx.post(
-                url,
-                headers=headers,
-                data=data,
-                files=files,
-                timeout=s.openai_transcribe_timeout_secs,
+            chunks = ffmpeg.prepare_upload_chunks(
+                request.wav,
+                request.wav.parent / f"{self.name}-upload",
+                max_bytes=cfg.max_upload_bytes,
+                bitrate_kbps=cfg.bitrate_kbps,
             )
-        except httpx.TimeoutException as exc:
-            raise TranscribeProviderTimeoutError(
-                reason="timeout",
-                details=f"openai transcribe timed out after {s.openai_transcribe_timeout_secs}s",
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise TranscribeProviderUnavailableError(
-                reason="openai_transport_error", details=str(exc)
-            ) from exc
-
-        if resp.status_code == 429:
-            raise TranscribeProviderUsageLimitError(
-                reason="openai_usage_limit", details=resp.text[:400]
-            )
-        if 500 <= resp.status_code < 600:
-            raise TranscribeProviderUnavailableError(
-                reason="openai_5xx", details=f"{resp.status_code}: {resp.text[:400]}"
-            )
-        if resp.status_code >= 400:
+        except ffmpeg.FfmpegError as exc:
             raise TranscribeProviderError(
-                reason="openai_http_error",
-                details=f"{resp.status_code}: {resp.text[:400]}",
-            )
-
-        try:
-            payload: dict[str, Any] = resp.json()
-        except ValueError as exc:
-            raise TranscribeProviderError(
-                reason="openai_bad_response", details=f"non-JSON body: {exc}"
+                reason=f"{self.name}_audio_prep", details=str(exc)
             ) from exc
 
-        transcript_text = str(payload.get("text") or "").strip()
+        texts: list[str] = []
+        languages: list[str] = []
+        total_duration = 0.0
+        have_duration = True
+        for chunk in chunks:
+            payload = self._post(cfg, chunk, request.language)
+            text = str(payload.get("text") or "").strip()
+            if text:
+                texts.append(text)
+            if payload.get("language"):
+                languages.append(_normalize_language(payload.get("language")))
+            raw_duration = payload.get("duration")
+            if isinstance(raw_duration, (int, float)):
+                total_duration += float(raw_duration)
+            else:
+                have_duration = False
+
+        transcript_text = " ".join(texts).strip()
         if not transcript_text:
             raise TranscribeProviderError(
-                reason="empty_response", details="openai returned empty transcript"
+                reason="empty_response", details=f"{self.name} returned empty transcript"
             )
-        detected_language = str(payload.get("language") or "unknown")
-        raw_duration = payload.get("duration")
-        duration = float(raw_duration) if isinstance(raw_duration, (int, float)) else (
+        # The language spoken longest wins; the first slice breaks ties.
+        detected_language = (
+            max(languages, key=lambda code: (languages.count(code), -languages.index(code)))
+            if languages else "unknown"
+        )
+        duration = total_duration if have_duration and total_duration > 0 else (
             float(request.duration_seconds) if request.duration_seconds else None
         )
-        backend = f"openai ({s.openai_transcribe_model})"
+        backend = f"{self.name} ({cfg.model})"
+        if len(chunks) > 1:
+            backend += f", {len(chunks)} slices"
         cost = self._estimate_cost(duration) or 0.0
 
         return TranscribeResult(
             transcript_md=_render_transcript_md(
                 title=request.title,
                 source_url=request.source_url,
-                source_audio="OpenAI hosted Whisper API",
+                source_audio=cfg.source_label,
                 backend=backend,
                 detected_language=detected_language,
                 language_probability=None,
@@ -516,6 +644,52 @@ class OpenAITranscribeProvider:
             vast_instance_id=0,
             vast_cost=cost,
             provider=self.name,
+        )
+
+
+class OpenAITranscribeProvider(_HostedWhisperProvider):
+    """Hosted OpenAI Whisper API fallback (`openai_transcribe_*` settings)."""
+
+    name = "openai"
+
+    def _config(self) -> _HostedConfig:
+        s = self._settings
+        return _HostedConfig(
+            api_key=s.openai_transcribe_api_key,
+            base_url=s.openai_transcribe_base_url,
+            model=s.openai_transcribe_model,
+            timeout_secs=s.openai_transcribe_timeout_secs,
+            cost_per_minute_usd=s.openai_transcribe_cost_per_minute_usd,
+            max_job_cost_usd=s.openai_transcribe_max_job_cost_usd,
+            max_upload_bytes=int(s.openai_transcribe_max_upload_mb * 1024 * 1024),
+            bitrate_kbps=s.hosted_transcribe_bitrate_kbps,
+            key_env="SCRIBE_OPENAI_TRANSCRIBE_API_KEY",
+            source_label="OpenAI hosted Whisper API",
+        )
+
+
+class GroqTranscribeProvider(_HostedWhisperProvider):
+    """Groq hosted whisper-large-v3-turbo fallback (`groq_transcribe_*`).
+
+    Same model family as the Vast path, served in seconds. The free tier caps
+    uploads at 25 MB per request and audio at ~2 h/hour, 8 h/day.
+    """
+
+    name = "groq"
+
+    def _config(self) -> _HostedConfig:
+        s = self._settings
+        return _HostedConfig(
+            api_key=s.groq_transcribe_api_key,
+            base_url=s.groq_transcribe_base_url,
+            model=s.groq_transcribe_model,
+            timeout_secs=s.groq_transcribe_timeout_secs,
+            cost_per_minute_usd=s.groq_transcribe_cost_per_minute_usd,
+            max_job_cost_usd=s.groq_transcribe_max_job_cost_usd,
+            max_upload_bytes=int(s.groq_transcribe_max_upload_mb * 1024 * 1024),
+            bitrate_kbps=s.hosted_transcribe_bitrate_kbps,
+            key_env="SCRIBE_GROQ_TRANSCRIBE_API_KEY",
+            source_label="Groq hosted Whisper API",
         )
 
 
@@ -599,6 +773,7 @@ class LocalWhisperProvider:
 PROVIDER_REGISTRY: dict[str, type[TranscribeProvider]] = {
     "vast": VastProvider,
     "openai": OpenAITranscribeProvider,
+    "groq": GroqTranscribeProvider,
     "local-whisper": LocalWhisperProvider,
 }
 

@@ -159,3 +159,85 @@ def transcode_archival_audio(src: Path, dest: Path) -> Path:
     if not dest.is_file() or dest.stat().st_size == 0:
         raise FfmpegError(f"archival audio transcode produced no output at {dest}")
     return dest
+
+
+@dataclass(frozen=True)
+class UploadChunk:
+    """One audio file to POST to a hosted transcription API.
+
+    `offset_seconds` is where the chunk starts in the original audio; chunks
+    are contiguous and non-overlapping, in playback order.
+    """
+
+    path: Path
+    content_type: str
+    offset_seconds: float
+
+
+def _encode_opus(src: Path, dest: Path, *, bitrate_kbps: int,
+                 start: float | None = None, length: float | None = None) -> Path:
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if start is not None:
+        cmd += ["-ss", f"{start:.3f}"]
+    cmd += ["-i", str(src)]
+    if length is not None:
+        cmd += ["-t", f"{length:.3f}"]
+    cmd += [
+        "-vn", "-ac", "1", "-ar", "16000",
+        "-c:a", "libopus", "-b:a", f"{bitrate_kbps}k", "-application", "voip",
+        str(dest),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise FfmpegError(f"opus encode failed (rc={proc.returncode}):\n{proc.stderr[-1500:]}")
+    if not dest.is_file() or dest.stat().st_size == 0:
+        raise FfmpegError(f"opus encode produced no output at {dest}")
+    return dest
+
+
+def prepare_upload_chunks(
+    wav: Path,
+    workdir: Path,
+    *,
+    max_bytes: int,
+    bitrate_kbps: int = 32,
+) -> list[UploadChunk]:
+    """Fit `wav` under a hosted API's per-request upload limit.
+
+    * A wav already within `max_bytes` is sent as-is (lossless, no ffmpeg).
+    * Otherwise it is re-encoded to mono Opus (~0.24 MB/min at 32 kbps, so a
+      25 MB limit holds ~1.7 h of audio in one request).
+    * If even the Opus file is too large, the audio is cut into equal
+      contiguous time slices, each re-encoded from the wav, sized so every
+      slice lands under ~90% of the limit.
+    """
+    if max_bytes <= 0 or wav.stat().st_size <= max_bytes:
+        return [UploadChunk(path=wav, content_type="audio/wav", offset_seconds=0.0)]
+
+    workdir.mkdir(parents=True, exist_ok=True)
+    whole = _encode_opus(wav, workdir / "upload.ogg", bitrate_kbps=bitrate_kbps)
+    size = whole.stat().st_size
+    if size <= max_bytes:
+        return [UploadChunk(path=whole, content_type="audio/ogg", offset_seconds=0.0)]
+
+    duration = probe_media(wav).duration_seconds
+    if not duration:
+        raise FfmpegError("cannot split audio for upload: unknown duration")
+    target = max_bytes * 0.9
+    count = max(2, int(-(-size // target)))  # ceil
+    slice_secs = duration / count + 1.0
+    chunks: list[UploadChunk] = []
+    start = 0.0
+    index = 0
+    while start < duration:
+        dest = workdir / f"upload-{index:03d}.ogg"
+        _encode_opus(wav, dest, bitrate_kbps=bitrate_kbps, start=start, length=slice_secs)
+        if dest.stat().st_size > max_bytes:
+            raise FfmpegError(
+                f"audio slice {index} is {dest.stat().st_size} bytes, over the {max_bytes} upload limit"
+            )
+        chunks.append(UploadChunk(path=dest, content_type="audio/ogg", offset_seconds=start))
+        start += slice_secs
+        index += 1
+    whole.unlink(missing_ok=True)
+    return chunks

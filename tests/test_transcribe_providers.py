@@ -17,6 +17,7 @@ from scribe.config import Settings
 from scribe.obs import metrics
 from scribe.pipeline import summary_providers, transcribe_providers
 from scribe.pipeline.transcribe_providers import (
+    GroqTranscribeProvider,
     LocalWhisperProvider,
     OpenAITranscribeProvider,
     TranscribeChainError,
@@ -547,3 +548,195 @@ def test_vast_deadline_before_outer_timer_does_not_fall_through(monkeypatch, fai
     with pytest.raises(TranscribeTimeoutError):
         transcribe_with_chain([VastProvider(), fallback], _req())
     assert fallback.calls == 0
+
+
+# ---------- GroqTranscribeProvider + upload preparation -----------------------
+
+
+def _groq_settings(**overrides) -> Settings:
+    s = Settings()
+    s.groq_transcribe_api_key = "gsk-test"
+    for k, v in overrides.items():
+        setattr(s, k, v)
+    return s
+
+
+def test_groq_registered_and_built_in_chain_order() -> None:
+    s = Settings()
+    s.transcribe_providers = ["vast", "groq"]
+    chain = build_provider_chain(s)
+    assert [p.name for p in chain] == ["vast", "groq"]
+    assert isinstance(chain[1], GroqTranscribeProvider)
+
+
+def test_groq_defaults() -> None:
+    s = Settings()
+    assert s.groq_transcribe_base_url == "https://api.groq.com/openai/v1"
+    assert s.groq_transcribe_model == "whisper-large-v3-turbo"
+    assert s.groq_transcribe_max_upload_mb < 25
+
+
+def test_groq_unavailable_without_api_key() -> None:
+    s = Settings()
+    s.groq_transcribe_api_key = ""
+    with pytest.raises(TranscribeProviderUnavailableError) as exc:
+        GroqTranscribeProvider(s).transcribe(_req())
+    assert exc.value.reason == "groq_no_api_key"
+    assert "SCRIBE_GROQ_TRANSCRIBE_API_KEY" in exc.value.details
+
+
+def test_groq_success_normalizes_language_name(monkeypatch, tmp_path) -> None:
+    wav = tmp_path / "input-16k.wav"
+    wav.write_bytes(b"RIFFfake")
+    posted: dict = {}
+
+    def fake_post(url, **kwargs):
+        posted["url"] = url
+        posted["data"] = kwargs["data"]
+        posted["auth"] = kwargs["headers"]["Authorization"]
+        posted["ctype"] = kwargs["files"]["file"][2]
+        return _FakeResp(200, payload={"text": " shalom ", "language": "Hebrew", "duration": 60.0})
+
+    monkeypatch.setattr(transcribe_providers.httpx, "post", fake_post)
+    result = GroqTranscribeProvider(_groq_settings()).transcribe(
+        TranscribeRequest(wav=wav, title="T", source_url="https://e/x")
+    )
+    assert posted["url"] == "https://api.groq.com/openai/v1/audio/transcriptions"
+    assert posted["data"]["model"] == "whisper-large-v3-turbo"
+    assert posted["auth"] == "Bearer gsk-test"
+    assert posted["ctype"] == "audio/wav"  # small wav goes as-is, lossless
+    assert result.provider == "groq"
+    assert result.detected_language == "he"
+    assert "shalom" in result.transcript_md
+    assert result.vast_cost == pytest.approx(0.04 / 60)
+
+
+def test_groq_joins_slices_in_order(monkeypatch, tmp_path) -> None:
+    from scribe.pipeline import ffmpeg as ff
+
+    wav = tmp_path / "input-16k.wav"
+    wav.write_bytes(b"x")
+    chunks = []
+    for i in range(3):
+        p = tmp_path / f"upload-{i:03d}.ogg"
+        p.write_bytes(b"ogg")
+        chunks.append(ff.UploadChunk(path=p, content_type="audio/ogg", offset_seconds=i * 600.0))
+    seen: dict = {}
+
+    def fake_prepare(src, workdir, *, max_bytes, bitrate_kbps):
+        seen["max_bytes"] = max_bytes
+        seen["bitrate"] = bitrate_kbps
+        return chunks
+
+    replies = iter([
+        {"text": "one", "language": "english", "duration": 600.0},
+        {"text": "two", "language": "russian", "duration": 600.0},
+        {"text": "three", "language": "english", "duration": 300.0},
+    ])
+    names: list[str] = []
+
+    def fake_post(url, **kwargs):
+        names.append(kwargs["files"]["file"][0])
+        return _FakeResp(200, payload=next(replies))
+
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", fake_prepare)
+    monkeypatch.setattr(transcribe_providers.httpx, "post", fake_post)
+    result = GroqTranscribeProvider(_groq_settings()).transcribe(_req(tmp_path))
+    assert names == ["upload-000.ogg", "upload-001.ogg", "upload-002.ogg"]
+    assert "one two three" in result.transcript_md
+    assert result.detected_language == "en"
+    assert result.duration_seconds == pytest.approx(1500.0)
+    assert "3 slices" in result.backend
+    assert seen["max_bytes"] == int(24.0 * 1024 * 1024)
+    assert seen["bitrate"] == 32
+
+
+def test_groq_slice_429_is_usage_limit(monkeypatch, tmp_path) -> None:
+    wav = tmp_path / "input-16k.wav"
+    wav.write_bytes(b"x")
+    monkeypatch.setattr(
+        transcribe_providers.httpx, "post", lambda *_a, **_k: _FakeResp(429, text="rate")
+    )
+    with pytest.raises(TranscribeProviderUsageLimitError) as exc:
+        GroqTranscribeProvider(_groq_settings()).transcribe(_req(tmp_path))
+    assert exc.value.reason == "groq_usage_limit"
+
+
+def test_groq_audio_prep_failure_advances_chain(monkeypatch, tmp_path) -> None:
+    from scribe.pipeline import ffmpeg as ff
+
+    def boom(*_a, **_k):
+        raise ff.FfmpegError("opus encode failed")
+
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", boom)
+    with pytest.raises(TranscribeProviderError) as exc:
+        GroqTranscribeProvider(_groq_settings()).transcribe(_req(tmp_path))
+    assert exc.value.reason == "groq_audio_prep"
+
+
+def _sine_wav(path: Path, seconds: int) -> Path:
+    import subprocess
+
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", f"sine=frequency=440:duration={seconds}", "-ar", "16000", "-ac", "1", str(path)],
+        check=True,
+    )
+    return path
+
+
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="needs ffmpeg")
+def test_prepare_upload_chunks_passthrough_compress_and_split(tmp_path) -> None:
+    from scribe.pipeline import ffmpeg as ff
+
+    wav = _sine_wav(tmp_path / "input-16k.wav", 120)  # ~3.8 MB
+    size = wav.stat().st_size
+
+    same = ff.prepare_upload_chunks(wav, tmp_path / "a", max_bytes=size + 1)
+    assert [c.path for c in same] == [wav]
+
+    small = ff.prepare_upload_chunks(wav, tmp_path / "b", max_bytes=size // 2)
+    assert len(small) == 1 and small[0].content_type == "audio/ogg"
+    opus_size = small[0].path.stat().st_size
+    assert opus_size < size // 4
+
+    sliced = ff.prepare_upload_chunks(wav, tmp_path / "c", max_bytes=opus_size // 2)
+    assert len(sliced) >= 2
+    assert all(c.path.stat().st_size <= opus_size // 2 for c in sliced)
+    assert [c.offset_seconds for c in sliced] == sorted(c.offset_seconds for c in sliced)
+    assert sliced[0].offset_seconds == 0.0
+
+
+# ---------- chain: hosted fallback after the Vast wall-clock timeout ----------
+
+
+class _FastFake(_FakeProvider):
+    fallback_after_timeout = True
+
+
+def test_vast_wallclock_timeout_falls_through_to_hosted_fallback() -> None:
+    vast = _FakeProvider("vast", script=[TranscribeTimeoutError("transcribe timed out after 1800s")])
+    slow = _FakeProvider("local-whisper", script=[_result("local-whisper")])
+    groq = _FastFake("groq", script=[_result("groq")])
+    attempts: list[tuple[str, str]] = []
+    result = transcribe_with_chain([vast, slow, groq], _req(), attempts=attempts)
+    assert result.provider == "groq"
+    assert slow.calls == 0
+    assert [a[0] for a in attempts] == ["vast", "local-whisper", "groq"]
+    assert attempts[1][1] == "skipped_after_timeout"
+    assert attempts[0][1].startswith("timeout")
+
+
+def test_vast_wallclock_timeout_still_raises_without_hosted_fallback() -> None:
+    vast = _FakeProvider("vast", script=[TranscribeTimeoutError("t")])
+    slow = _FakeProvider("local-whisper", script=[_result("local-whisper")])
+    with pytest.raises(TranscribeTimeoutError):
+        transcribe_with_chain([vast, slow], _req())
+    assert slow.calls == 0
+
+
+def test_hosted_providers_are_marked_fast() -> None:
+    assert GroqTranscribeProvider.fallback_after_timeout is True
+    assert OpenAITranscribeProvider.fallback_after_timeout is True
+    assert getattr(LocalWhisperProvider, "fallback_after_timeout", False) is False
+    assert getattr(VastProvider, "fallback_after_timeout", False) is False
