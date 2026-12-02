@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.25.7] - 2026-12-02
+
+_Bump: patch_
+
+- fix: stop the recurring job failures (Vast host reputation, CUDA reruns, yt-dlp bump, non-media URLs) (#500)
+
 ## [v0.25.6] - 2026-11-29
 
 _Bump: patch_
