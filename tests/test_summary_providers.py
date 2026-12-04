@@ -991,7 +991,7 @@ def test_cliproxy_provider_wires_settings_and_prefixed_model(
     """`cliproxy:scribe/gpt-5.5` targets the broker credential registered with
     `prefix: scribe`, sends the bearer key, and carries no codex flock (the
     broker owns token refresh) so summaries are not serialised."""
-    monkeypatch.setattr(summarizer.settings, "cliproxy_base_url", "http://10.10.0.13:8317/v1")
+    monkeypatch.setattr(summarizer.settings, "cliproxy_base_url", "http://192.0.2.13:8317/v1")
     monkeypatch.setattr(summarizer.settings, "cliproxy_api_key", "sk-scribe-test")
     monkeypatch.setattr(summarizer.settings, "cliproxy_timeout_secs", 30)
     monkeypatch.setattr(
@@ -1019,7 +1019,7 @@ def test_cliproxy_provider_wires_settings_and_prefixed_model(
     result = summarize_with_chain(chain, "prompt")
 
     assert isinstance(result, SummaryResult)
-    assert seen["url"] == "http://10.10.0.13:8317/v1/chat/completions"
+    assert seen["url"] == "http://192.0.2.13:8317/v1/chat/completions"
     assert seen["model"] == "scribe/gpt-5.5"
     assert seen["auth"] == "Bearer sk-scribe-test"
 
@@ -1029,7 +1029,7 @@ def test_cliproxy_without_api_key_is_unavailable_and_chain_advances(
 ) -> None:
     """An unconfigured broker key must not crash the pipeline: the provider
     reports Unavailable and the next chain entry runs."""
-    monkeypatch.setattr(summarizer.settings, "cliproxy_base_url", "http://10.10.0.13:8317/v1")
+    monkeypatch.setattr(summarizer.settings, "cliproxy_base_url", "http://192.0.2.13:8317/v1")
     monkeypatch.setattr(summarizer.settings, "cliproxy_api_key", "")
     monkeypatch.setattr(summarizer.settings, "freellmapi_base_url", "http://gw:13032/v1")
     monkeypatch.setattr(summarizer.settings, "freellmapi_api_key", "key")

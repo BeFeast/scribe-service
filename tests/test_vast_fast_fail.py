@@ -190,7 +190,7 @@ def test_wait_remote_ready_fast_fails_on_failed_actual_status(monkeypatch, tmp_p
 
     with pytest.raises(VastInstanceFailedError) as excinfo:
         _wait_remote_ready(
-            "vast-test-key", 9999, "10.0.0.1", 22, key, started, deadline, price=0.20, max_cost=0.25,
+            "vast-test-key", 9999, "192.0.2.1", 22, key, started, deadline, price=0.20, max_cost=0.25,
             ready_timeout=600.0, ready_started=started, label="offer_id=42 host_id=54454",
         )
     msg = str(excinfo.value)

@@ -232,6 +232,60 @@ Store the returned `stx_...` token in the extension and send it as
 `Authorization: Bearer stx_...` on `POST /jobs`. The raw public transcript and
 summary links under `/transcripts/{id}` remain public.
 
+### Trusted LAN behind a reverse proxy or tunnel
+
+"Trusted LAN" means the client address is inside `SCRIBE_TRUSTED_CIDRS`
+(default: loopback only). Which address counts as the client depends on
+`SCRIBE_TRUSTED_PROXIES`:
+
+- **Unset (default).** `X-Forwarded-For` is never read; the TCP peer is the
+  client. A request whose TCP peer sends `X-Forwarded-For` is not treated as
+  trusted LAN: that peer is a proxy nobody declared, and the real client is
+  unknown.
+- **Set** (comma-separated CIDRs/IPs of your proxies). A request carrying
+  `X-Forwarded-For` counts only when its TCP peer is one of them; from any
+  other peer it is not trusted LAN. The chain is read right-to-left,
+  skipping declared proxies, so a client cannot spoof the leftmost entry.
+  All `X-Forwarded-For` header lines are read, in order. The client stays
+  unresolved, and is never trusted, when the chain has an empty or non-IP
+  entry (a port, `unknown`, an obfuscated identifier, an IPv6 zone id),
+  when a declared proxy sends no `X-Forwarded-For`, or when the chain holds
+  only declared proxies.
+
+The image starts uvicorn with `--no-proxy-headers`, so only scribe reads
+`X-Forwarded-For`. If you launch uvicorn yourself behind a proxy, pass the
+same flag. The same applies to `X-Forwarded-Proto`: scribe honours it (only
+`http`/`https`, the rightmost value) only from a declared proxy, and only to
+pick the scheme of share links when `SCRIBE_PUBLIC_BASE_URL` is still the
+localhost default. **In production, set `SCRIBE_PUBLIC_BASE_URL` explicitly**
+to the public `https://` origin; share links then never depend on request
+headers.
+
+**What scribe can and cannot detect.** It sees only the TCP peer and the
+`X-Forwarded-For` chain it receives. The undeclared-proxy check applies to
+the immediate peer, and only when `X-Forwarded-For` is present. scribe
+cannot tell that a request was proxied in these cases:
+
+- a proxy that strips or does not send `X-Forwarded-For` looks like a
+  direct client at the proxy's own address;
+- an undeclared proxy further up the chain whose address is inside
+  `SCRIBE_TRUSTED_CIDRS` looks like a trusted LAN client to the declared
+  proxy below it.
+
+Either case grants trusted-LAN access to everything that proxy forwards.
+Behind any reverse proxy or tunnel (nginx, Caddy, Traefik, a
+Cloudflare/ngrok-style tunnel, a container ingress), the whole chain is
+therefore the operator's responsibility:
+
+- `SCRIBE_TRUSTED_PROXIES` is **required** and must list **every** hop that
+  forwards client traffic to scribe, not only the last one;
+- every hop must append to `X-Forwarded-For`, never strip or overwrite it;
+- `SCRIBE_TRUSTED_CIDRS` must not contain the address of any proxy or
+  tunnel that accepts traffic from the internet.
+
+At startup scribe logs a warning when `SCRIBE_TRUSTED_CIDRS` is customised but
+`SCRIBE_TRUSTED_PROXIES` is empty.
+
 ## Secret delivery (Infisical Agent sidecar)
 
 `scribe` reads its boot-time secrets (`SCRIBE_TRUSTED_CIDRS`,

@@ -185,7 +185,7 @@ def test_build_settings_does_not_clobber_env_with_empty_infisical_values(
     behaviour silently nulled out `SCRIBE_MACHINE_BEARER_TOKEN` /
     `SCRIBE_TRUSTED_CIDRS` and locked every LAN client out with `401`."""
 
-    monkeypatch.setenv("SCRIBE_TRUSTED_CIDRS", "10.10.0.0/16")
+    monkeypatch.setenv("SCRIBE_TRUSTED_CIDRS", "192.0.2.0/24")
     monkeypatch.setenv("SCRIBE_MACHINE_BEARER_TOKEN", "env-bearer")
     monkeypatch.setattr(
         config_module,
@@ -202,7 +202,7 @@ def test_build_settings_does_not_clobber_env_with_empty_infisical_values(
 
     settings = build_settings()
 
-    assert settings.trusted_cidrs == "10.10.0.0/16"
+    assert settings.trusted_cidrs == "192.0.2.0/24"
     assert settings.machine_bearer_token == "env-bearer"
     # Non-empty Infisical values still take precedence over env defaults.
     assert settings.public_base_url == "https://infisical.example.test"

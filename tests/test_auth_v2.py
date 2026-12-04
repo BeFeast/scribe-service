@@ -11,14 +11,21 @@ from scribe.config import settings
 from scribe.db.models import ExtensionToken, Job, JobStatus, Owner, Transcript, User
 from scribe.main import app
 
+# An address outside every trusted CIDR. The connection itself comes from it:
+# without trusted_proxies, X-Forwarded-For is ignored, so a header cannot make
+# TestClient's (trusted) peer look external.
+EXTERNAL_PEER = ("203.0.113.10", 50000)
 
-def _client(db_session):
+
+def _client(db_session, *, external: bool = False):
     app.dependency_overrides[routes_module.get_session] = lambda: db_session
+    if external:
+        return TestClient(app, client=EXTERNAL_PEER)
     return TestClient(app)
 
 
 def _external_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {"X-Forwarded-For": "203.0.113.10"}
+    headers: dict[str, str] = {}
     if extra:
         headers.update(extra)
     return headers
@@ -74,7 +81,7 @@ def _seed_transcript(
 
 
 def test_external_unauthenticated_post_jobs_is_rejected(db_session):
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         resp = client.post(
             "/jobs",
             json={"url": "https://youtu.be/jNQXAC9IVRw"},
@@ -98,7 +105,7 @@ def test_authorized_clerk_user_can_post_jobs_and_owns_row(db_session, monkeypatc
     _clear_auth(db_session)
     monkeypatch.setattr(settings, "auth_test_mode", True)
     user = _seed_user(db_session, email="admin@example.test", subject="user_123", role="admin")
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         resp = client.post(
             "/jobs",
             json={"url": "https://youtu.be/dQw4w9WgXcQ"},
@@ -127,7 +134,7 @@ def test_owner_scoped_reads_include_pre_migration_subject_rows(db_session, monke
         owner_subject="user_legacy",
     )
 
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         resp = client.get(
             "/api/library",
             headers=_external_headers(
@@ -149,7 +156,7 @@ def test_clerk_identity_conflict_returns_forbidden(db_session, monkeypatch):
     _seed_user(db_session, email="subject@example.test", subject="user_subject")
     _seed_user(db_session, email="email@example.test", subject="user_email")
 
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         resp = client.post(
             "/jobs",
             json={"url": "https://youtu.be/dQw4w9WgXcQ"},
@@ -180,7 +187,7 @@ def test_bootstrap_admin_email_creates_first_user(db_session, monkeypatch):
     _clear_auth(db_session)
     monkeypatch.setattr(settings, "auth_test_mode", True)
     monkeypatch.setattr(settings, "bootstrap_admin_email", "first@example.test")
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         resp = client.post(
             "/jobs",
             json={"url": "https://youtu.be/dQw4w9WgXcQ"},
@@ -203,7 +210,7 @@ def test_unauthorized_clerk_user_is_rejected(db_session, monkeypatch):
     _clear_auth(db_session)
     monkeypatch.setattr(settings, "auth_test_mode", True)
     _seed_user(db_session, email="allowed@example.test", subject="user_allowed")
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         resp = client.post(
             "/jobs",
             json={"url": "https://youtu.be/dQw4w9WgXcQ"},
@@ -281,7 +288,7 @@ def test_extension_token_can_submit_outside_lan(db_session, monkeypatch):
     _clear_auth(db_session)
     monkeypatch.setattr(settings, "auth_test_mode", True)
     user = _seed_user(db_session, email="ext@example.test", subject="user_ext")
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         token_resp = client.post(
             "/api/auth/extension-token",
             json={"label": "Chrome"},
@@ -320,7 +327,7 @@ def test_trusted_lan_without_clerk_session_cannot_mint_extension_token(db_sessio
 
 def test_machine_bearer_token_can_submit_outside_lan(db_session, monkeypatch):
     monkeypatch.setattr(settings, "machine_bearer_token", "machine-test-token")
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         resp = client.post(
             "/jobs",
             json={"url": "https://youtu.be/3JZ_D3ELwOQ"},
@@ -341,7 +348,7 @@ def test_admin_user_apis_require_admin_role(db_session, monkeypatch):
             "X-Scribe-Test-Email": "user@example.test",
         }
     )
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         list_resp = client.get("/api/admin/users", headers=headers)
         add_resp = client.post(
             "/api/admin/users",
@@ -373,7 +380,7 @@ def test_admin_user_apis_list_add_update_and_disable(db_session, monkeypatch):
             "X-Scribe-Test-Email": "admin@example.test",
         }
     )
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         list_resp = client.get("/api/admin/users", headers=headers)
         create_resp = client.post(
             "/api/admin/users",
@@ -421,7 +428,7 @@ def test_admin_user_api_rejects_self_disable(db_session, monkeypatch):
             "X-Scribe-Test-Email": "admin@example.test",
         }
     )
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         disable_resp = client.post(f"/api/admin/users/{admin.id}/disable", headers=headers)
     app.dependency_overrides.pop(routes_module.get_session, None)
 
@@ -435,7 +442,7 @@ def test_admin_user_api_rejects_last_active_admin_disable(db_session, monkeypatc
     admin = _seed_user(db_session, email="admin@example.test", subject="user_admin", role="admin")
 
     headers = _external_headers({"Authorization": "Bearer machine-test-token"})
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         disable_resp = client.post(f"/api/admin/users/{admin.id}/disable", headers=headers)
     app.dependency_overrides.pop(routes_module.get_session, None)
 
@@ -449,7 +456,7 @@ def test_admin_user_api_rejects_last_active_admin_demote(db_session, monkeypatch
     admin = _seed_user(db_session, email="admin@example.test", subject="user_admin", role="admin")
 
     headers = _external_headers({"Authorization": "Bearer machine-test-token"})
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         role_resp = client.post(f"/api/admin/users/{admin.id}/role", json={"role": "user"}, headers=headers)
     app.dependency_overrides.pop(routes_module.get_session, None)
 
@@ -466,7 +473,7 @@ def test_library_is_owner_scoped_for_users_and_broad_for_admin(db_session, monke
     first_transcript = _seed_transcript(db_session, video_id="ownerone111", owner_id=first.owner_id)
     second_transcript = _seed_transcript(db_session, video_id="ownertwo222", owner_id=second.owner_id)
 
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         user_resp = client.get(
             "/api/library",
             headers=_external_headers(
@@ -540,7 +547,7 @@ def test_admin_test_alert_requires_admin_and_reports_delivery(db_session, monkey
     def headers(subject: str, email: str) -> dict:
         return _external_headers({"X-Scribe-Test-Clerk-Sub": subject, "X-Scribe-Test-Email": email})
 
-    with _client(db_session) as client:
+    with _client(db_session, external=True) as client:
         denied = client.post("/admin/alerts/test", headers=headers("user_regular", "user@example.test"))
         allowed = client.post("/admin/alerts/test", headers=headers("user_admin", "admin@example.test"))
     app.dependency_overrides.pop(routes_module.get_session, None)

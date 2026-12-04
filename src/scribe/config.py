@@ -619,9 +619,15 @@ class Settings(BaseSettings):
     # Trusted reverse-proxy peers (#348). Comma-separated CIDRs/IPs whose
     # direct peer connection we trust to have appended the real client IP to
     # `X-Forwarded-For`. When unset (empty), XFF is never honoured and the
-    # immediate peer IP is used for CIDR auth + logging (safe default). When
-    # set, XFF is walked right-to-left skipping trusted proxies so a client
+    # immediate peer IP is used for CIDR auth + logging. A request carrying
+    # XFF is trusted-LAN only when its immediate peer is listed here; the XFF
+    # chain is then walked right-to-left skipping listed proxies, so a client
     # cannot spoof the leftmost entry.
+    # REQUIRED behind any reverse proxy or tunnel, listing every hop that
+    # forwards client traffic. scribe sees only the immediate peer: a proxy
+    # that strips XFF, or an undeclared hop inside `trusted_cidrs` further up
+    # the chain, still looks like a trusted client (README, "Trusted LAN
+    # behind a reverse proxy or tunnel").
     trusted_proxies: str = ""
 
     # Upload-your-own-video archival media store (#408). Users can upload a

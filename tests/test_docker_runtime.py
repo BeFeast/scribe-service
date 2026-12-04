@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import textwrap
@@ -84,7 +86,10 @@ def test_compose_pins_project_subnet_and_external_db_dev_net() -> None:
     scribe-backups sidecar stays inside SCRIBE_TRUSTED_CIDRS) and the external
     db-dev-net is declared so the infisical-agent reaches Infisical."""
     compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
-    assert "172.29.0.0/16" in compose
+    subnets = re.findall(r"^\s*-\s*subnet:\s*(\S+)\s*$", compose, re.MULTILINE)
+    assert subnets, "compose.yaml must pin the project network subnet"
+    for subnet in subnets:
+        assert ipaddress.ip_network(subnet).is_private
     assert "db-dev-net:" in compose
     assert "external: true" in compose
 
@@ -210,7 +215,7 @@ def test_entrypoint_fails_loud_when_required_secrets_missing(tmp_path: pathlib.P
 def test_entrypoint_boots_when_env_file_provides_required_secrets(tmp_path: pathlib.Path) -> None:
     env_file = tmp_path / "scribe.env"
     env_file.write_text(
-        "SCRIBE_TRUSTED_CIDRS=10.10.0.0/16\nSCRIBE_MACHINE_BEARER_TOKEN=fixture-bearer\n",
+        "SCRIBE_TRUSTED_CIDRS=192.0.2.0/24\nSCRIBE_MACHINE_BEARER_TOKEN=fixture-bearer\n",
         encoding="utf-8",
     )
     result = _run_entrypoint({"SCRIBE_INFISICAL_ENV_FILE": str(env_file)})
@@ -226,7 +231,7 @@ def test_entrypoint_boots_when_env_already_carries_secrets(tmp_path: pathlib.Pat
     result = _run_entrypoint(
         {
             "SCRIBE_INFISICAL_ENV_FILE": str(missing_path),
-            "SCRIBE_TRUSTED_CIDRS": "10.10.0.0/16",
+            "SCRIBE_TRUSTED_CIDRS": "192.0.2.0/24",
             "SCRIBE_MACHINE_BEARER_TOKEN": "fixture-bearer",
         }
     )
@@ -279,3 +284,12 @@ def test_runtime_docs_describe_resilient_secret_delivery(doc_path: str) -> None:
     assert "db-dev-net" in text
     assert "last-known-good" in text.lower()
     assert "fail-loud" in text.lower()
+
+
+def test_uvicorn_does_not_rewrite_client_from_proxy_headers() -> None:
+    """X-Forwarded-For is resolved in one layer only (scribe's
+    SCRIBE_TRUSTED_PROXIES). uvicorn's own proxy-header handling would
+    replace the peer address before scribe sees it."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    cmd = next(line for line in dockerfile.splitlines() if line.startswith("CMD "))
+    assert '"--no-proxy-headers"' in cmd

@@ -79,4 +79,6 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD curl -fsS http://localhost:8000/healthz || exit 1
 ENTRYPOINT ["/app/docker/entrypoint.sh"]
-CMD ["uv", "run", "uvicorn", "scribe.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# --no-proxy-headers: uvicorn must not rewrite the client address from
+# X-Forwarded-For; scribe resolves it in one place (SCRIBE_TRUSTED_PROXIES).
+CMD ["uv", "run", "uvicorn", "scribe.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

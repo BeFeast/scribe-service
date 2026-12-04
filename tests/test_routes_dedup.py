@@ -150,12 +150,11 @@ def test_post_jobs_lan_cookies_rejected_when_flag_off(client, db_session, monkey
     """Default (#405 opt-in off): a real trusted-LAN request with cookies but
     no owner token still hits the strict #308 gate and 403s before the DB."""
     monkeypatch.setattr(settings, "lan_youtube_cookies_enabled", False)
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
 
     resp = client.post(
         "/jobs",
         json={"url": "https://youtu.be/lanoff12345", "youtube_cookies": VALID_COOKIES_BLOB},
-        headers={"X-Forwarded-For": "10.10.0.42"},
     )
     assert resp.status_code == 403, resp.text
     assert "owner" in resp.json()["detail"].lower()
@@ -205,15 +204,12 @@ def test_post_jobs_machine_bearer_cookies_rejected_even_with_flag_on(
     it 403s for cookie submits even with the #405 opt-in on, from the LAN."""
     monkeypatch.setattr(settings, "lan_youtube_cookies_enabled", True)
     monkeypatch.setattr(settings, "machine_bearer_token", "machine-token")
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
 
     resp = client.post(
         "/jobs",
         json={"url": "https://youtu.be/lanmach1234", "youtube_cookies": VALID_COOKIES_BLOB},
-        headers={
-            "Authorization": "Bearer machine-token",
-            "X-Forwarded-For": "10.10.0.42",
-        },
+        headers={"Authorization": "Bearer machine-token"},
     )
     assert resp.status_code == 403, resp.text
     assert "owner" in resp.json()["detail"].lower()
@@ -243,12 +239,11 @@ def test_post_jobs_lan_cookies_rejected_without_default_owner(client, db_session
 
 
 def test_post_jobs_lan_cookies_via_undeclared_proxy_rejected(client, db_session, monkeypatch):
-    """Reverse-proxy laundering guard: a spoofed X-Forwarded-For claiming a
-    trusted (loopback) address makes the request *classify* as trusted-LAN when
-    trusted_proxies is unset (the immediate peer is trusted, so the spoofable
-    leftmost XFF entry is honoured). The cookie exception must still be refused,
-    because an undeclared proxy on a trusted address could launder an external
-    caller into the trusted CIDR. Without a token this 403s before the DB."""
+    """Reverse-proxy laundering guard: with trusted_proxies unset, an
+    X-Forwarded-For header from a trusted peer means an undeclared proxy may
+    sit on that trusted address and forward external callers. The request is
+    not trusted-LAN at all (a spoofed loopback entry does not help), so
+    without a token it 401s before the DB and nothing reaches the jar."""
     from scribe.api import cookie_jar
 
     monkeypatch.setattr(settings, "lan_youtube_cookies_enabled", True)
@@ -262,8 +257,7 @@ def test_post_jobs_lan_cookies_via_undeclared_proxy_rejected(client, db_session,
         json={"url": "https://youtu.be/lanproxy123", "youtube_cookies": VALID_COOKIES_BLOB},
         headers={"X-Forwarded-For": "127.0.0.1"},
     )
-    assert resp.status_code == 403, resp.text
-    assert "owner" in resp.json()["detail"].lower()
+    assert resp.status_code == 401, resp.text
     assert "LOGIN_INFO" not in resp.text
     assert db_session.scalar(select(func.count()).select_from(Job)) == before
     assert cookie_jar.take(resp.json().get("job_id")) is None
@@ -399,12 +393,11 @@ def test_post_jobs_clerk_owner_is_stored(client, db_session):
 def test_post_jobs_trusted_lan_uses_default_owner(client, db_session, monkeypatch):
     monkeypatch.setattr(settings, "default_owner_subject", "default-subject")
     monkeypatch.setattr(settings, "default_owner_email", "default@example.test")
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
 
     resp = client.post(
         "/jobs",
         json={"url": "https://youtu.be/lanowner12"},
-        headers={"X-Forwarded-For": "10.10.0.42"},
     )
 
     assert resp.status_code == 201, resp.text

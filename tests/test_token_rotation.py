@@ -67,7 +67,7 @@ def _clear_token_rows(session) -> None:
 def rotate_env(db_session, monkeypatch):
     """External-IP operator env: only the machine bearer token authenticates."""
     _clear_token_rows(db_session)
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
     monkeypatch.setattr(settings, "machine_bearer_token", ENV_TOKEN)
     monkeypatch.setattr(settings, "machine_bearer_grace_seconds", 300)
     _override_session(db_session)
@@ -172,7 +172,7 @@ def test_second_rotation_demotes_current_to_previous(rotate_env, db_session):
 
 
 def test_disabled_extension_token_rejected_immediately(db_session, monkeypatch):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
     monkeypatch.setattr(settings, "machine_bearer_token", "")
     _override_session(db_session)
     try:

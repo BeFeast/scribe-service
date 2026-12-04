@@ -241,7 +241,7 @@ def test_flag_on_lan_cookies_via_undeclared_proxy_is_403(client, monkeypatch):
     resp = client.post(
         "/jobs",
         json={"url": "https://youtu.be/dQw4w9WgXcQ", "youtube_cookies": VALID_COOKIES},
-        headers={"X-Forwarded-For": "10.10.0.42"},
+        headers={"X-Forwarded-For": "192.0.2.42"},
     )
     assert resp.status_code == 403
     assert "owner" in resp.json()["detail"].lower()
@@ -254,7 +254,8 @@ def test_flag_on_lan_cookies_via_declared_proxy_passes_gate(client, monkeypatch)
     exception applies again — it clears the gate and blows up in the DB path."""
     monkeypatch.setattr(settings, "lan_youtube_cookies_enabled", True)
     monkeypatch.setattr(settings, "default_owner_subject", "default-subject")
-    monkeypatch.setattr(settings, "trusted_proxies", "127.0.0.0/8")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
+    monkeypatch.setattr(settings, "trusted_proxies", "198.51.100.0/30")
     _override_actor(_lan_actor())
 
     def _explode(*_a, **_k):
@@ -262,10 +263,12 @@ def test_flag_on_lan_cookies_via_declared_proxy_passes_gate(client, monkeypatch)
 
     monkeypatch.setattr(routes_module, "initial_video_key", lambda url: "vid")
     monkeypatch.setattr(routes_module, "current_owner", _explode)
-    resp = client.post(
+    # The peer is the declared proxy; the forwarded client is on the LAN.
+    via_proxy = TestClient(app, raise_server_exceptions=False, client=("198.51.100.1", 50000))
+    resp = via_proxy.post(
         "/jobs",
         json={"url": "https://youtu.be/dQw4w9WgXcQ", "youtube_cookies": VALID_COOKIES},
-        headers={"X-Forwarded-For": "10.10.0.42"},
+        headers={"X-Forwarded-For": "192.0.2.42"},
     )
     assert resp.status_code == 500
 

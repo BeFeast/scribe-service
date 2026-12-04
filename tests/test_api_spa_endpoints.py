@@ -42,6 +42,13 @@ def client(db_session):
     settings.config_api_bearer_token = old_token
 
 
+def _external_client() -> TestClient:
+    """A client connecting from outside every trusted CIDR. Uses the
+    ``client`` fixture's session override; X-Forwarded-For cannot make the
+    trusted TestClient peer look external (no trusted_proxies)."""
+    return TestClient(app, client=("203.0.113.10", 50000))
+
+
 def _seed_transcript(
     session,
     *,
@@ -1064,18 +1071,18 @@ def _seed_user(session, *, subject: str, email: str | None = None, role: str = "
 
 
 def test_direct_transcript_endpoints_require_auth(client, db_session, monkeypatch):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
     _, transcript = _seed_transcript(
         db_session,
         video_id="private1111",
         title="Private",
         summary_md="private summary",
     )
-    remote_headers = {"x-forwarded-for": "203.0.113.10"}
+    remote = _external_client()
 
-    detail = client.get(f"/transcripts/{transcript.id}", headers=remote_headers)
-    summary = client.get(f"/transcripts/{transcript.id}/summary.md", headers=remote_headers)
-    raw = client.get(f"/transcripts/{transcript.id}/transcript.md", headers=remote_headers)
+    detail = remote.get(f"/transcripts/{transcript.id}")
+    summary = remote.get(f"/transcripts/{transcript.id}/summary.md")
+    raw = remote.get(f"/transcripts/{transcript.id}/transcript.md")
 
     assert detail.status_code == 401
     assert summary.status_code == 401
@@ -1087,7 +1094,7 @@ def test_direct_transcript_endpoints_require_auth(client, db_session, monkeypatc
 
 def test_share_token_serves_summary_without_direct_auth(client, db_session, monkeypatch):
     monkeypatch.setattr(settings, "auth_test_mode", True)
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
     _seed_user(db_session, subject="user_a")
     _, transcript = _seed_transcript(
         db_session,
@@ -1108,10 +1115,7 @@ def test_share_token_serves_summary_without_direct_auth(client, db_session, monk
     token = created.json()["token"]
     assert f"/transcripts/{transcript.id}" not in share_url
 
-    direct = client.get(
-        f"/transcripts/{transcript.id}/summary.md",
-        headers={"x-forwarded-for": "203.0.113.10"},
-    )
+    direct = _external_client().get(f"/transcripts/{transcript.id}/summary.md")
     shared = client.get(f"/share/{token}")
 
     assert direct.status_code == 401

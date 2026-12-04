@@ -125,14 +125,13 @@ def test_upload_requires_auth(monkeypatch, tmp_path):
     # No require_actor override + non-trusted client → 401 like POST /jobs.
     monkeypatch.setattr(settings, "temp_dir", str(tmp_path))
     monkeypatch.setattr(routes_module.media_store, "is_configured", lambda: True)
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
     app.dependency_overrides[routes_module.get_session] = _no_db_session
     try:
-        c = TestClient(app, raise_server_exceptions=False)
+        c = TestClient(app, raise_server_exceptions=False, client=("8.8.8.8", 50000))
         r = c.post(
             "/jobs/upload",
             files={"file": ("v.mp4", b"data", "video/mp4")},
-            headers={"x-forwarded-for": "8.8.8.8"},
         )
         assert r.status_code == 401
     finally:

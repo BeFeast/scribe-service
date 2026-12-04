@@ -17,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from scribe import __version__
 from scribe.alerts import alerts_configured, log_alert_channel_state
+from scribe.api.auth import warn_if_proxy_undeclared
 from scribe.api.routes import router as api_router
 from scribe.config import settings
 from scribe.obs import ops as ops_helpers
@@ -40,6 +41,7 @@ async def lifespan(app: FastAPI):
     except (SQLAlchemyError, ValueError):
         log.exception("runtime config overlay failed")
     log_alert_channel_state()
+    warn_if_proxy_undeclared()
     if settings.auth_test_mode:
         log.warning("auth test mode is enabled; test identity headers can impersonate local users")
     threads = []

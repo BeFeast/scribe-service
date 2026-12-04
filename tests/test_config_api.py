@@ -317,7 +317,7 @@ def test_post_config_requires_operator_auth_from_external_ip(db_session):
     try:
         _clear_config(db_session)
         app.dependency_overrides[routes_module.get_session] = lambda: db_session
-        settings.trusted_cidrs = "10.10.0.0/16"
+        settings.trusted_cidrs = "192.0.2.0/24"
         settings.machine_bearer_token = MACHINE_TOKEN
         client = TestClient(app, client=EXTERNAL_CLIENT)
 
@@ -369,7 +369,7 @@ def clerk_auth(clerk_keys):
     sources = set(settings._runtime_sources)
     _, _, jwks = clerk_keys
     settings.config_api_bearer_token = ""
-    settings.trusted_cidrs = "10.10.0.0/16"
+    settings.trusted_cidrs = "192.0.2.0/24"
     settings.auth_allowed_emails = CLERK_EMAIL
     settings.auth_clerk_issuer = CLERK_ISSUER
     settings.auth_clerk_jwks_url = ""
@@ -571,9 +571,9 @@ def test_auth_config_is_public_and_reports_trusted_lan(db_session):
     try:
         settings.clerk_publishable_key = "pk_test_public"
         settings.clerk_frontend_api = "clerk.example.test"
-        settings.trusted_cidrs = "10.10.0.0/16"
+        settings.trusted_cidrs = "192.0.2.0/24"
         app.dependency_overrides[routes_module.get_session] = lambda: db_session
-        client = TestClient(app, client=("10.10.0.18", 50000))
+        client = TestClient(app, client=("192.0.2.18", 50000))
 
         resp = client.get("/api/auth/config")
 
@@ -595,10 +595,10 @@ def test_trusted_lan_can_save_config_without_bearer(db_session):
     try:
         _clear_config(db_session)
         settings.config_api_bearer_token = TEST_TOKEN
-        settings.trusted_cidrs = "10.10.0.0/16"
+        settings.trusted_cidrs = "192.0.2.0/24"
         settings.daily_spend_cap_usd = 7.0
         app.dependency_overrides[routes_module.get_session] = lambda: db_session
-        client = TestClient(app, client=("10.10.0.42", 50000))
+        client = TestClient(app, client=("192.0.2.42", 50000))
 
         resp = client.post("/api/config", json={"daily_spend_cap_usd": 7.0})
 
@@ -633,7 +633,7 @@ def test_parse_runtime_config_rejects_fractional_int():
 
 def test_settings_rejects_invalid_trusted_cidr():
     try:
-        Settings(trusted_cidrs="10.10.0.0/16,not-a-cidr")
+        Settings(trusted_cidrs="192.0.2.0/24,not-a-cidr")
     except ValidationError as exc:
         assert "SCRIBE_TRUSTED_CIDRS contains invalid CIDR" in str(exc)
     else:
@@ -641,7 +641,7 @@ def test_settings_rejects_invalid_trusted_cidr():
 
 
 def test_rotate_token_endpoint_requires_operator_auth_from_external_ip(monkeypatch):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "192.0.2.0/24")
     monkeypatch.setattr(settings, "machine_bearer_token", MACHINE_TOKEN)
     client = TestClient(app, client=EXTERNAL_CLIENT)
     resp = client.post("/api/config/rotate-token", headers={"Authorization": "Bearer wrong"})

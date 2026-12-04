@@ -7,6 +7,8 @@ import datetime as dt
 import hashlib
 import ipaddress
 import json
+import logging
+import os
 import secrets
 from dataclasses import dataclass
 from typing import Literal
@@ -27,6 +29,11 @@ from scribe.db.models import ExtensionToken, Owner, User
 _JWKS_CACHE: dict[tuple[str, str], dict] = {}
 _CLERK_USER_CACHE: dict[str, OwnerIdentity | None] = {}
 _TOKEN_PREFIX = "stx_"
+_DEFAULT_TRUSTED_CIDRS = frozenset({"127.0.0.0/8", "::1/128"})
+_PROXY_WARNING_EMITTED = False
+_TEST_CLIENT_HOST = "testclient"
+
+logger = logging.getLogger(__name__)
 
 Role = Literal["admin", "user", "machine", "lan"]
 
@@ -95,24 +102,57 @@ def current_owner(request: Request, session: Session | None = None) -> OwnerIden
 
 
 def is_trusted_lan_request(request: Request) -> bool:
+    """Is the caller on the trusted LAN?
+
+    Fails closed for an undeclared reverse proxy (see
+    ``lan_request_proxy_safe``): a request that carries X-Forwarded-For from a
+    peer that is not a declared proxy is never trusted-LAN, even when that
+    peer is inside ``trusted_cidrs``. A request whose client address cannot
+    be established (``_client_ip`` returns ``""``) is never trusted-LAN
+    either."""
+    if not lan_request_proxy_safe(request):
+        return False
     return _is_trusted_host(_client_ip(request))
 
 
 def lan_request_proxy_safe(request: Request) -> bool:
     """Is the trusted-LAN classification safe from reverse-proxy laundering?
 
-    ``is_trusted_lan_request`` trusts the immediate peer, so a reverse proxy on
-    a trusted address (e.g. loopback, which is in the default ``trusted_cidrs``)
-    makes every forwarded external client look like the LAN. If a request
-    carries an ``X-Forwarded-For`` header but no ``trusted_proxies`` are
-    configured, the proxy is undeclared: the real client is unknown and the
-    header is client-spoofable (see ``_client_ip``), so the classification must
-    not be used to grant a privilege like the #405 cookie exception. Returns
-    ``False`` in that case, ``True`` otherwise (direct connection, or a proxy
-    whose topology the operator has declared via ``trusted_proxies``)."""
-    if request.headers.get("x-forwarded-for") and not settings.trusted_proxies.strip():
-        return False
-    return True
+    Proxies add X-Forwarded-For, so its presence (even as an empty header)
+    means the TCP peer is a proxy. Unless that peer is itself listed in
+    ``trusted_proxies``, it is an undeclared proxy: the real client is
+    unknown, and a proxy or tunnel on a trusted address would otherwise make
+    every client it forwards look like the LAN. This holds whether
+    ``trusted_proxies`` is empty or lists other proxies. Returns ``False`` in
+    that case, ``True`` otherwise (no X-Forwarded-For, or the peer is a
+    declared proxy). ``is_trusted_lan_request`` applies this check; the #405
+    cookie exception also checks it explicitly."""
+    if "x-forwarded-for" not in request.headers:
+        return True
+    return peer_is_declared_proxy(request)
+
+
+def peer_is_declared_proxy(request: Request) -> bool:
+    """Is the immediate TCP peer listed in ``trusted_proxies``?"""
+    peer = request.client.host if request.client else ""
+    return _host_in_networks(peer, _trusted_proxy_networks())
+
+
+def forwarded_proto(request: Request) -> str | None:
+    """The scheme the client used, as reported by a declared proxy.
+
+    uvicorn runs with ``--no-proxy-headers``, so ``request.url`` keeps the
+    scheme of the hop to scribe (plain ``http`` behind a TLS-terminating
+    proxy). ``X-Forwarded-Proto`` is honoured only when the immediate peer is
+    a declared proxy, and only its rightmost value (set by that proxy) is
+    used. Anything other than ``http`` or ``https`` is ignored."""
+    if not peer_is_declared_proxy(request):
+        return None
+    fields = request.headers.getlist("x-forwarded-proto")
+    if not fields:
+        return None
+    value = ",".join(fields).split(",")[-1].strip().lower()
+    return value if value in {"http", "https"} else None
 
 
 def _bearer_token(request: Request, *, strict: bool = False) -> str | None:
@@ -147,8 +187,17 @@ def _trusted_proxy_networks() -> list[ipaddress._BaseNetwork]:
     return networks
 
 
+def _is_test_client(host: str) -> bool:
+    """Starlette's TestClient reports its peer as the literal ``testclient``.
+    Honour it only inside a pytest run: in production the peer comes from the
+    ASGI server as an IP address (uvicorn runs with ``--no-proxy-headers``, so
+    it never substitutes a header value), and X-Forwarded-For entries are
+    validated as IP addresses before use."""
+    return host == _TEST_CLIENT_HOST and "PYTEST_CURRENT_TEST" in os.environ
+
+
 def _is_trusted_host(host: str) -> bool:
-    if host == "testclient":
+    if _is_test_client(host):
         return True
     try:
         ip = ipaddress.ip_address(host)
@@ -158,10 +207,10 @@ def _is_trusted_host(host: str) -> bool:
 
 
 def _host_in_networks(host: str, networks: list[ipaddress._BaseNetwork]) -> bool:
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
+    # Same plain-literal rule as X-Forwarded-For entries (no zone id).
+    if not _is_ip(host):
         return False
+    ip = ipaddress.ip_address(host)
     return any(ip in network for network in networks)
 
 
@@ -171,25 +220,81 @@ def _client_ip(request: Request) -> str:
     With ``trusted_proxies`` configured, X-Forwarded-For is honoured only when
     the immediate peer is a configured proxy, and the chain is walked
     right-to-left skipping trusted proxies so a client cannot spoof the
-    leftmost entry. Without ``trusted_proxies`` the safe default is preserved
-    (XFF is ignored unless the immediate peer is itself trusted via
-    ``trusted_cidrs`` / testclient), matching pre-#348 behaviour.
+    leftmost entry. All X-Forwarded-For header lines are read, in order. A
+    chain with an empty or non-IP entry (port, ``unknown``, obfuscated id,
+    IPv6 zone id) is ambiguous and resolves to ``""``, which is never
+    trusted. So does a declared proxy that sends no X-Forwarded-For, or a
+    chain made only of declared proxies: no client address is established.
+
+    Without ``trusted_proxies`` X-Forwarded-For is never read: the immediate
+    peer is the client. Honouring XFF from a merely *trusted* peer (one inside
+    ``trusted_cidrs``) would let any caller behind a reverse proxy or tunnel
+    on a trusted address claim a trusted IP in the header and be classified
+    as the trusted LAN. Deployments behind a proxy must declare it in
+    ``trusted_proxies``; until they do, ``is_trusted_lan_request`` refuses
+    forwarded requests outright.
     """
     peer = request.client.host if request.client else ""
-    xff = request.headers.get("x-forwarded-for", "")
     proxies = _trusted_proxy_networks()
-    if proxies:
-        if not _host_in_networks(peer, proxies):
-            return peer
-        candidates = [c.strip() for c in xff.split(",") if c.strip()]
-        for candidate in reversed(candidates):
-            if not _host_in_networks(candidate, proxies):
-                return candidate
+    if not proxies:
         return peer
-    forwarded_for = xff.split(",", 1)[0].strip()
-    if forwarded_for and _is_trusted_host(peer):
-        return forwarded_for
-    return peer
+    if not _host_in_networks(peer, proxies):
+        return peer
+    fields = request.headers.getlist("x-forwarded-for")
+    if not fields:
+        # A declared proxy with no forwarded client: the client is unknown.
+        # Returning the proxy's own address would grant trusted-LAN whenever
+        # trusted_proxies overlaps trusted_cidrs.
+        return ""
+    # Multiple header lines form one list, in order (RFC 9110 5.3); reading
+    # only the first line would skip the entry our proxy appended.
+    candidates = [c.strip() for c in ",".join(fields).split(",")]
+    if any(not _is_ip(c) for c in candidates):
+        # Empty, blank or malformed entries (ports, "unknown", obfuscated
+        # identifiers): the chain is ambiguous, so the client is unresolved
+        # and never trusted.
+        return ""
+    for candidate in reversed(candidates):
+        if not _host_in_networks(candidate, proxies):
+            return candidate
+    # Only proxies in the chain: no client address was established.
+    return ""
+
+
+def _is_ip(value: str) -> bool:
+    """A plain IPv4/IPv6 literal: no port, brackets or IPv6 zone id."""
+    if "%" in value:
+        return False
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def warn_if_proxy_undeclared() -> bool:
+    """Log a one-time WARNING when ``trusted_cidrs`` is customised but no
+    ``trusted_proxies`` are declared.
+
+    In that configuration X-Forwarded-For is ignored and the immediate peer
+    decides trusted-LAN access, so a reverse proxy or tunnel on a trusted
+    address would make every client it forwards look like the LAN. Returns
+    ``True`` when the warning was emitted."""
+    global _PROXY_WARNING_EMITTED
+    if _PROXY_WARNING_EMITTED:
+        return False
+    cidrs = {c.strip() for c in settings.trusted_cidrs.split(",") if c.strip()}
+    if cidrs == _DEFAULT_TRUSTED_CIDRS or _trusted_proxy_networks():
+        return False
+    _PROXY_WARNING_EMITTED = True
+    logger.warning(
+        "SCRIBE_TRUSTED_CIDRS is customised but SCRIBE_TRUSTED_PROXIES is empty: "
+        "X-Forwarded-For is ignored and the immediate peer address decides "
+        "trusted-LAN access. If scribe runs behind a reverse proxy or tunnel, "
+        "declare it in SCRIBE_TRUSTED_PROXIES; otherwise every request it "
+        "forwards is treated as coming from the proxy's address."
+    )
+    return True
 
 
 def _normal_email(value: str | None) -> str | None:

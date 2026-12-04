@@ -9,8 +9,10 @@ the version scribe:current points to as the "running" version that the fake
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import types
@@ -177,9 +179,12 @@ def test_no_hardcoded_hosts_or_paths() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
     assert "SCRIBE_STACK_DIR" in text
     assert "SCRIBE_HEALTH_URL" in text
-    # The real devbox host and stack path must come from env, never baked in.
-    assert "10.10.0.13" not in text
-    assert "/opt/stacks" not in text
+    # The runtime host and stack path must come from env, never baked in:
+    # no IP address literals and no absolute stack directory.
+    for literal in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text):
+        assert ipaddress.ip_address(literal).is_loopback, literal
+    assert not re.search(r"(?m)^\s*SCRIBE_STACK_DIR=/", text)
+    assert "/opt/" not in text
 
 
 # --- argument validation ----------------------------------------------------

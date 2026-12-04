@@ -34,6 +34,7 @@ from scribe.api.auth import (
     current_actor,
     current_owner,
     default_owner,
+    forwarded_proto,
     is_trusted_lan_request,
     lan_request_proxy_safe,
     new_extension_token,
@@ -359,11 +360,18 @@ def _share_base(request: Request | None = None) -> str:
 
     `settings.public_base_url`, unless it is still the localhost default and a
     request is at hand, in which case the request's own base URL is used so
-    dev and test links point at the server that minted them.
+    dev and test links point at the server that minted them. Behind a
+    TLS-terminating proxy that base is plain ``http``; the scheme a declared
+    proxy reports in X-Forwarded-Proto replaces it, so bearer-token links are
+    not downgraded. Production should set `public_base_url` explicitly.
     """
     base = settings.public_base_url.rstrip("/")
     if request is not None and base == _LOCALHOST_PUBLIC_BASE_URL:
-        base = str(request.base_url).rstrip("/")
+        request_base = request.base_url
+        proto = forwarded_proto(request)
+        if proto is not None:
+            request_base = request_base.replace(scheme=proto)
+        base = str(request_base).rstrip("/")
     return base
 
 
@@ -972,7 +980,10 @@ def _create_url_job(
         #  - lan_request_proxy_safe() rejects the undeclared-reverse-proxy case
         #    (proxy on a trusted address, trusted_proxies unset) where a
         #    forwarded external caller would otherwise be laundered into the
-        #    trusted CIDR via a spoofable X-Forwarded-For.
+        #    trusted CIDR by the proxy's own peer address. X-Forwarded-For is
+        #    never trusted in that mode; its presence only flags the proxy.
+        #    is_trusted_lan_request() applies the same check; it is repeated
+        #    here so this privilege never depends on that detail.
         lan_cookies_ok = (
             settings.lan_youtube_cookies_enabled
             and actor.is_trusted_lan
