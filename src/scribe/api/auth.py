@@ -9,7 +9,6 @@ import ipaddress
 import json
 import secrets
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Literal
 from urllib.parse import quote
 
@@ -30,13 +29,6 @@ _CLERK_USER_CACHE: dict[str, OwnerIdentity | None] = {}
 _TOKEN_PREFIX = "stx_"
 
 Role = Literal["admin", "user", "machine", "lan"]
-
-
-class AuthState(StrEnum):
-    public = "public"
-    trusted_lan = "trusted_lan"
-    machine_bearer = "machine_bearer"
-    clerk_user = "clerk_user"
 
 
 @dataclass(frozen=True)
@@ -100,26 +92,6 @@ def current_owner(request: Request, session: Session | None = None) -> OwnerIden
     if is_trusted_lan_request(request):
         return default_owner()
     return None
-
-
-def classify_auth(request: Request, session: Session | None = None) -> AuthState:
-    bearer = _bearer_token(request, strict=True)
-    if bearer:
-        if machine_bearer_matches(bearer, session):
-            return AuthState.machine_bearer
-        if _clerk_configured():
-            _validate_clerk_user(bearer)
-            return AuthState.clerk_user
-    if is_trusted_lan_request(request):
-        return AuthState.trusted_lan
-    return AuthState.public
-
-
-def require_operator_auth(request: Request) -> AuthState:
-    state = classify_auth(request)
-    if state == AuthState.public:
-        raise HTTPException(status_code=401, detail="trusted LAN or bearer token required")
-    return state
 
 
 def is_trusted_lan_request(request: Request) -> bool:
@@ -490,7 +462,7 @@ def _bootstrap_user(session: Session, *, subject: str, email: str, display_name:
 
 
 def _find_or_link_user(
-    session: Session, *, subject: str, email: str, display_name: str | None
+    session: Session, *, subject: str, email: str, display_name: str | None, allow_bootstrap: bool = True
 ) -> User | None:
     subject_user = session.scalar(select(User).where(User.clerk_subject == subject))
     email_user = session.scalar(select(User).where(User.primary_email == email))
@@ -499,6 +471,8 @@ def _find_or_link_user(
 
     user = subject_user or email_user
     if user is None:
+        if not allow_bootstrap:
+            return None
         return _bootstrap_user(session, subject=subject, email=email, display_name=display_name)
     if user.clerk_subject is None:
         user.clerk_subject = subject
@@ -513,13 +487,12 @@ def _find_or_link_user(
     return user
 
 
-def _actor_from_clerk_token(session: Session, token: str) -> Actor:
+def _actor_from_clerk_token(session: Session, token: str, *, allow_bootstrap: bool = True) -> Actor:
     claims = _validate_clerk_user(token)
     subject = str(claims.get("sub") or "").strip()
     email = _claims_email(claims)
-    if not subject or email is None:
-        if not subject:
-            raise HTTPException(status_code=401, detail="Clerk token is missing subject")
+    if not subject:
+        raise HTTPException(status_code=401, detail="Clerk token is missing subject")
 
     display_name = _claims_name(claims)
     if email is None or display_name is None:
@@ -539,7 +512,9 @@ def _actor_from_clerk_token(session: Session, token: str) -> Actor:
     if email is None:
         raise HTTPException(status_code=401, detail="Clerk token is missing email")
 
-    user = _find_or_link_user(session, subject=subject, email=email, display_name=display_name)
+    user = _find_or_link_user(
+        session, subject=subject, email=email, display_name=display_name, allow_bootstrap=allow_bootstrap
+    )
     if user is None:
         raise HTTPException(status_code=403, detail="Scribe access is not allowed for this Clerk user")
     return _actor_from_user(user, kind="clerk")
@@ -577,14 +552,20 @@ def _actor_from_test_headers(request: Request, session: Session) -> Actor | None
 def current_actor(
     request: Request,
     session: Session,
-    credentials: HTTPAuthorizationCredentials | None,
+    credentials: HTTPAuthorizationCredentials | None = None,
+    *,
+    for_operator: bool = False,
 ) -> Actor:
-    if test_actor := _actor_from_test_headers(request, session):
-        return test_actor
-    if request.headers.get("authorization") and credentials is None:
-        raise HTTPException(status_code=401, detail="invalid authorization header")
-    if credentials is not None and credentials.scheme.lower() == "bearer":
-        token = credentials.credentials
+    if for_operator:
+        token = _bearer_token(request, strict=True)
+    else:
+        if test_actor := _actor_from_test_headers(request, session):
+            return test_actor
+        if request.headers.get("authorization") and credentials is None:
+            raise HTTPException(status_code=401, detail="invalid authorization header")
+        token = credentials.credentials if credentials and credentials.scheme.lower() == "bearer" else None
+
+    if token is not None:
         if machine_bearer_matches(token, session):
             owner = default_owner()
             return Actor(
@@ -596,7 +577,9 @@ def current_actor(
             )
         if extension_actor := _actor_from_extension_token(session, token):
             return extension_actor
-        if not _clerk_configured():
+        if _clerk_configured():
+            return _actor_from_clerk_token(session, token, allow_bootstrap=not for_operator)
+        if not for_operator:
             if is_trusted_lan_request(request):
                 owner = _owner_from_clerk_jwt(token, verify=False)
                 if owner is not None:
@@ -608,9 +591,10 @@ def current_actor(
                         display_name=owner.display_name,
                     )
             raise HTTPException(status_code=401, detail="invalid bearer token")
-        return _actor_from_clerk_token(session, token)
     if is_trusted_lan_request(request):
         return Actor(kind="trusted-lan", role="lan")
+    if for_operator:
+        raise HTTPException(status_code=401, detail="trusted LAN or bearer token required")
     raise HTTPException(status_code=401, detail="authentication required")
 
 

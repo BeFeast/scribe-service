@@ -11,16 +11,17 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from jwt.algorithms import RSAAlgorithm
 from pydantic import ValidationError
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from scribe.api import routes as routes_module
-from scribe.api.auth import clear_jwks_cache
+from scribe.api.auth import clear_jwks_cache, new_extension_token, token_hash
 from scribe.config import RUNTIME_CONFIG, RuntimeConfigSpec, Settings, parse_runtime_config_value, settings
-from scribe.db.models import AppConfig
+from scribe.db.models import AppConfig, ExtensionToken, Owner, User
 from scribe.main import app
 
 TEST_TOKEN = "test-config-token"
 MACHINE_TOKEN = "test-machine-token"
+EXTERNAL_CLIENT = ("external-client", 50000)
 
 
 def _client(db_session) -> TestClient:
@@ -318,7 +319,7 @@ def test_post_config_requires_operator_auth_from_external_ip(db_session):
         app.dependency_overrides[routes_module.get_session] = lambda: db_session
         settings.trusted_cidrs = "10.10.0.0/16"
         settings.machine_bearer_token = MACHINE_TOKEN
-        client = TestClient(app, client=("203.0.113.10", 50000))
+        client = TestClient(app, client=EXTERNAL_CLIENT)
 
         resp = client.post("/api/config", json={"daily_spend_cap_usd": 1.0})
 
@@ -349,9 +350,11 @@ def test_config_allows_access_when_bearer_token_unset(db_session):
 
 
 CLERK_ISSUER = "https://clerk.example.test"
+CLERK_EMAIL = "allowed@example.test"
+CLERK_SUBJECT = "user_local_fixture"
 
 
-@pytest.fixture()
+@pytest.fixture(scope="module")
 def clerk_keys():
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     wrong_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -367,7 +370,7 @@ def clerk_auth(clerk_keys):
     _, _, jwks = clerk_keys
     settings.config_api_bearer_token = ""
     settings.trusted_cidrs = "10.10.0.0/16"
-    settings.auth_allowed_emails = "allowed@example.test"
+    settings.auth_allowed_emails = CLERK_EMAIL
     settings.auth_clerk_issuer = CLERK_ISSUER
     settings.auth_clerk_jwks_url = ""
     settings.auth_clerk_jwks_json = json.dumps(jwks)
@@ -382,14 +385,15 @@ def clerk_auth(clerk_keys):
 def _clerk_token(
     private_key,
     *,
-    email: str | None = "allowed@example.test",
+    email: str | None = CLERK_EMAIL,
     issuer: str = CLERK_ISSUER,
     expires_delta: dt.timedelta = dt.timedelta(minutes=5),
 ) -> str:
     now = dt.datetime.now(dt.UTC)
     claims: dict[str, object] = {
         "iss": issuer,
-        "sub": "user_local_fixture",
+        "sub": CLERK_SUBJECT,
+        "name": "Clerk test user",
         "iat": now,
         "exp": now + expires_delta,
     }
@@ -402,7 +406,7 @@ def _post_config_with_clerk(db_session, token: str):
     _clear_config(db_session)
     app.dependency_overrides[routes_module.get_session] = lambda: db_session
     try:
-        return TestClient(app, client=("203.0.113.10", 50000)).post(
+        return TestClient(app, client=EXTERNAL_CLIENT).post(
             "/api/config",
             headers={"Authorization": f"Bearer {token}"},
             json={"daily_spend_cap_usd": 1.0},
@@ -412,11 +416,123 @@ def _post_config_with_clerk(db_session, token: str):
         _clear_config(db_session)
 
 
-def test_config_accepts_allowed_clerk_user(db_session, clerk_auth, clerk_keys):
+@pytest.fixture()
+def operator_user(db_session):
+    user = User(
+        owner=Owner(display_name="Clerk test user"),
+        clerk_subject=CLERK_SUBJECT,
+        primary_email=CLERK_EMAIL,
+        display_name="Clerk test user",
+        role="user",
+    )
+    db_session.add(user)
+    db_session.commit()
+    yield user
+    db_session.delete(user)
+    db_session.delete(user.owner)
+    db_session.commit()
+
+
+def test_config_accepts_active_clerk_admin(db_session, clerk_auth, clerk_keys, operator_user):
+    operator_user.role = "admin"
+    db_session.commit()
     private_key, _, _ = clerk_keys
     token = _clerk_token(private_key)
     resp = _post_config_with_clerk(db_session, token)
     assert resp.status_code == 200, resp.text
+
+
+def test_clerk_admin_can_load_spa_admin_data(db_session, clerk_auth, clerk_keys, operator_user, monkeypatch):
+    operator_user.role = "admin"
+    db_session.commit()
+    private_key, _, _ = clerk_keys
+    monkeypatch.setitem(app.dependency_overrides, routes_module.get_session, lambda: db_session)
+    client = TestClient(
+        app, client=EXTERNAL_CLIENT, headers={"Authorization": f"Bearer {_clerk_token(private_key)}"}
+    )
+
+    me = client.get("/api/auth/me")
+    assert me.status_code == 200, me.text
+    assert me.json()["role"] == "admin"
+    for path in ("/api/config", "/api/prompts", "/api/prompts/v1", "/api/admin/users"):
+        response = client.get(path)
+        assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/api/config", None),
+        ("POST", "/api/config", {"daily_spend_cap_usd": 1.0}),
+        ("POST", "/api/config/rotate-token", None),
+        ("DELETE", "/admin/transcripts/1", None),
+        ("GET", "/api/jobs/recent-failures", None),
+        ("GET", "/api/prompts", None),
+        ("POST", "/api/prompts/active", {"version": "v1"}),
+        ("POST", "/api/prompts/dry-run", {"version": "v1", "transcript_id": 1}),
+        ("GET", "/api/prompts/v1", None),
+        ("POST", "/api/prompts/v1", {"body": "fixture prompt"}),
+        ("POST", "/transcripts/1/resummarize", None),
+        ("POST", "/admin/jobs/1/cancel", None),
+        ("GET", "/admin/backup-status", None),
+        ("GET", "/admin/daily-report", None),
+    ],
+)
+def test_operator_routes_reject_non_admin_clerk_users(
+    db_session, clerk_auth, clerk_keys, operator_user, monkeypatch, method, path, body
+):
+    monkeypatch.setattr(settings, "auth_allowed_emails", "")
+    private_key, _, _ = clerk_keys
+    monkeypatch.setitem(app.dependency_overrides, routes_module.get_session, lambda: db_session)
+
+    client = TestClient(app, client=EXTERNAL_CLIENT)
+    response = client.request(method, path, headers={"Authorization": f"Bearer {_clerk_token(private_key)}"}, json=body)
+
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "admin role required"
+
+
+def test_config_rejects_disabled_clerk_admin(db_session, clerk_auth, clerk_keys, operator_user):
+    operator_user.role = "admin"
+    operator_user.disabled = True
+    db_session.commit()
+    private_key, _, _ = clerk_keys
+
+    response = _post_config_with_clerk(db_session, _clerk_token(private_key))
+
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "Scribe user is disabled"
+
+
+def test_config_rejects_unknown_clerk_user(db_session, clerk_auth, clerk_keys, monkeypatch):
+    private_key, _, _ = clerk_keys
+    monkeypatch.setattr(settings, "bootstrap_admin_email", CLERK_EMAIL)
+
+    response = _post_config_with_clerk(db_session, _clerk_token(private_key))
+
+    assert response.status_code == 403, response.text
+    assert db_session.scalar(select(User).where(User.clerk_subject == CLERK_SUBJECT)) is None
+
+
+@pytest.mark.parametrize(("role", "expected_status"), [("user", 403), ("admin", 200)])
+def test_operator_extension_token_inherits_role(
+    db_session, clerk_auth, operator_user, monkeypatch, role, expected_status
+):
+    operator_user.role = role
+    token = new_extension_token()
+    row = ExtensionToken(user_id=operator_user.id, token_hash=token_hash(token), label="Test extension")
+    db_session.add(row)
+    db_session.commit()
+    monkeypatch.setitem(app.dependency_overrides, routes_module.get_session, lambda: db_session)
+
+    try:
+        response = TestClient(app, client=EXTERNAL_CLIENT).get(
+            "/api/config", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert response.status_code == expected_status, response.text
+    finally:
+        db_session.delete(row)
+        db_session.commit()
 
 
 def test_config_rejects_clerk_user_outside_email_allowlist(db_session, clerk_auth, clerk_keys):
@@ -527,7 +643,7 @@ def test_settings_rejects_invalid_trusted_cidr():
 def test_rotate_token_endpoint_requires_operator_auth_from_external_ip(monkeypatch):
     monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
     monkeypatch.setattr(settings, "machine_bearer_token", MACHINE_TOKEN)
-    client = TestClient(app, client=("203.0.113.10", 50000))
+    client = TestClient(app, client=EXTERNAL_CLIENT)
     resp = client.post("/api/config/rotate-token", headers={"Authorization": "Bearer wrong"})
     assert resp.status_code == 401
 

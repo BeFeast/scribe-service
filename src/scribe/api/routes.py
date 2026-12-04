@@ -30,7 +30,6 @@ from sqlalchemy.orm import Session
 from scribe.api import ai_share, cookie_jar
 from scribe.api.auth import (
     Actor,
-    AuthState,
     OwnerIdentity,
     current_actor,
     current_owner,
@@ -38,7 +37,6 @@ from scribe.api.auth import (
     is_trusted_lan_request,
     lan_request_proxy_safe,
     new_extension_token,
-    require_operator_auth,
     token_hash,
 )
 from scribe.api.preflight import match_url
@@ -237,6 +235,14 @@ def require_admin_actor(actor: Actor = Depends(require_actor)) -> Actor:
     if not actor.is_admin:
         raise HTTPException(status_code=403, detail="admin role required")
     return actor
+
+
+def require_operator_auth(
+    request: Request,
+    session: Session = Depends(get_session),
+) -> Actor:
+    """Authorize an existing admin while retaining the operator LAN fallback."""
+    return require_admin_actor(current_actor(request, session, for_operator=True))
 
 
 def _summary_state(t: Transcript) -> str:
@@ -658,7 +664,7 @@ def get_auth_config(request: Request, response: Response) -> AuthConfigResponse:
 
 
 @router.get("/api/config", response_model=ConfigResponse)
-def get_config(_auth: AuthState = Depends(require_operator_auth)) -> ConfigResponse:
+def get_config(_actor: Actor = Depends(require_operator_auth)) -> ConfigResponse:
     return _config_response()
 
 
@@ -666,7 +672,7 @@ def get_config(_auth: AuthState = Depends(require_operator_auth)) -> ConfigRespo
 def update_config(
     body: dict[str, object] = Body(...),
     session: Session = Depends(get_session),
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
 ) -> ConfigResponse:
     unknown = sorted(set(body) - set(RUNTIME_CONFIG))
     if unknown:
@@ -713,7 +719,7 @@ def update_config(
 @router.post("/api/config/rotate-token", response_model=MachineBearerRotateView)
 def rotate_token(
     session: Session = Depends(get_session),
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
 ) -> MachineBearerRotateView:
     """Rotate the machine bearer token without a restart.
 
@@ -1379,7 +1385,7 @@ def get_transcript_detail(
 def admin_delete_transcript(
     transcript_id: int,
     session: Session = Depends(get_session),
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
 ) -> Response:
     """Remove a transcript and its owning job from the operator UI.
 
@@ -1554,7 +1560,7 @@ def api_jobs_recent_failures(
     response: Response,
     request: Request,
     session: Session = Depends(get_session),
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
     limit: int = Query(10, ge=1, le=50),
 ) -> RecentFailuresResponse:
     """Return the newest failed jobs for the Queue failure rail."""
@@ -1913,7 +1919,7 @@ def _prompt_error(exc: prompts.PromptError) -> HTTPException:
 
 
 @router.get("/api/prompts", response_model=PromptListView, tags=["prompts"])
-def list_prompt_versions(_auth: AuthState = Depends(require_operator_auth)) -> PromptListView:
+def list_prompt_versions(_actor: Actor = Depends(require_operator_auth)) -> PromptListView:
     try:
         active, versions = prompts.list_prompts()
     except prompts.PromptError as exc:
@@ -1936,7 +1942,7 @@ def list_prompt_versions(_auth: AuthState = Depends(require_operator_auth)) -> P
 @router.post("/api/prompts/active", response_model=PromptListView, tags=["prompts"])
 def set_active_prompt(
     body: PromptActiveWrite,
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
 ) -> PromptListView:
     try:
         prompts.set_active_version(body.version)
@@ -1962,7 +1968,7 @@ def set_active_prompt(
 async def dry_run_prompt(
     body: PromptDryRunCreate,
     session: Session = Depends(get_session),
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
 ) -> PromptDryRunView:
     try:
         prompts.validate_version(body.version)
@@ -1997,7 +2003,7 @@ async def dry_run_prompt(
 @router.get("/api/prompts/{version}", tags=["prompts"])
 def get_prompt_version(
     version: str,
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
 ) -> Response:
     try:
         body = prompts.read_prompt(version)
@@ -2010,7 +2016,7 @@ def get_prompt_version(
 def write_prompt_version(
     version: str,
     body: PromptWrite,
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
 ) -> Response:
     try:
         prompts.write_prompt(version, body.body)
@@ -2140,7 +2146,7 @@ async def resummarize(
     request: Request,
     csrf_token: str | None = Form(None),
     session: Session = Depends(get_session),
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
 ):
     """Re-run the summarizer on an existing transcript (partial or done) and
     UPDATE the row. Useful when codex was down at the time of the original job.
@@ -2244,7 +2250,7 @@ def admin_test_alert(_actor: Actor = Depends(require_admin_actor)) -> dict:
 def admin_cancel_job(
     job_id: int,
     session: Session = Depends(get_session),
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
 ) -> JobView:
     """Mark an in-flight job failed so workers and queue polling stop tracking it."""
     job = session.scalar(select(Job).where(Job.id == job_id).with_for_update())
@@ -2434,7 +2440,7 @@ def get_metrics(session: Session = Depends(get_session)) -> Response:
 
 
 @router.get("/admin/backup-status")
-def backup_status(_auth: AuthState = Depends(require_operator_auth)) -> dict:
+def backup_status(_actor: Actor = Depends(require_operator_auth)) -> dict:
     """Read the heartbeat written by the scribe-backups sidecar (PRD §4.12).
 
     Cheap, file-based, no DB hit — designed for `curl -f` healthcheck polling.
@@ -2685,7 +2691,7 @@ def api_ops(
 @router.get("/admin/daily-report")
 def daily_report(
     session: Session = Depends(get_session),
-    _auth: AuthState = Depends(require_operator_auth),
+    _actor: Actor = Depends(require_operator_auth),
     days: int = Query(1, ge=1, le=30),
 ) -> dict:
     """Aggregate stats for the last N days (default 1). Intended for a small
