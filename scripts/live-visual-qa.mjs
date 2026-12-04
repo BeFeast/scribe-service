@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const BASE_URL = process.env.SCRIBE_VISUAL_QA_BASE_URL ?? "http://10.10.0.13:13120/";
+const BASE_URL = process.env.SCRIBE_VISUAL_QA_BASE_URL ?? "http://localhost:13120/";
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const OUT_DIR = process.env.SCRIBE_VISUAL_QA_OUT_DIR ?? join(ROOT, "artifacts/visual-qa");
 const CHROME = process.env.CHROME_BIN ?? "google-chrome";

@@ -90,14 +90,14 @@ def _params(stmt) -> set[object]:
 
 @pytest.mark.parametrize("path", LEGACY_PATHS)
 def test_anonymous_external_request_is_401(monkeypatch, path):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     resp = TestClient(app, client=EXTERNAL).get(path)
     assert resp.status_code == 401
 
 
 @pytest.mark.parametrize("path", LEGACY_PATHS)
 def test_forged_unsigned_jwt_is_401_when_clerk_configured(monkeypatch, clerk_key, path):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     token = _unsigned_jwt({"sub": "victim-owner", "iss": CLERK_ISSUER, "exp": 4102444800})
     resp = TestClient(app, client=EXTERNAL).get(path, headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == 401
@@ -105,7 +105,7 @@ def test_forged_unsigned_jwt_is_401_when_clerk_configured(monkeypatch, clerk_key
 
 @pytest.mark.parametrize("path", LEGACY_PATHS)
 def test_forged_unsigned_jwt_is_401_when_clerk_not_configured(monkeypatch, path):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     monkeypatch.setattr(settings, "auth_clerk_issuer", "")
     token = _unsigned_jwt({"sub": "victim-owner"})
     resp = TestClient(app, client=EXTERNAL).get(path, headers={"Authorization": f"Bearer {token}"})
@@ -113,24 +113,24 @@ def test_forged_unsigned_jwt_is_401_when_clerk_not_configured(monkeypatch, path)
 
 
 def test_current_owner_ignores_forged_jwt_subject(monkeypatch, clerk_key):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     monkeypatch.setattr(settings, "default_owner_subject", "default-owner")
     forged = _unsigned_jwt({"sub": "victim-owner", "iss": CLERK_ISSUER, "exp": 4102444800})
 
     assert auth_module.current_owner(_request(client=EXTERNAL, bearer=forged)) is None
-    lan_owner = auth_module.current_owner(_request(client=("10.10.0.5", 1), bearer=forged))
+    lan_owner = auth_module.current_owner(_request(client=("198.51.100.5", 1), bearer=forged))
     assert lan_owner is not None and lan_owner.subject == "default-owner"
 
 
 def test_current_owner_accepts_verified_jwt_subject(monkeypatch, clerk_key):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     token = _signed_jwt(clerk_key, sub="owner-a", email="a@example.test")
     owner = auth_module.current_owner(_request(client=EXTERNAL, bearer=token))
     assert owner is not None and owner.subject == "owner-a"
 
 
 def test_current_owner_ignores_unverified_jwt_outside_lan_without_clerk(monkeypatch):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     monkeypatch.setattr(settings, "auth_clerk_issuer", "")
     forged = _unsigned_jwt({"sub": "victim-owner"})
     assert auth_module.current_owner(_request(client=EXTERNAL, bearer=forged)) is None
@@ -235,7 +235,7 @@ def two_owners(db_session):
 @pytest.mark.parametrize("path", LEGACY_PATHS)
 def test_owner_a_cannot_see_owner_b(monkeypatch, two_owners, path):
     a, b = two_owners
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     monkeypatch.setattr(settings, "auth_test_mode", True)
     resp = TestClient(app, client=EXTERNAL).get(
         path,
@@ -249,7 +249,7 @@ def test_owner_a_cannot_see_owner_b(monkeypatch, two_owners, path):
 @pytest.mark.parametrize("path", LEGACY_PATHS)
 def test_verified_jwt_is_scoped_to_its_owner(monkeypatch, clerk_key, two_owners, path):
     a, b = two_owners
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     token = _signed_jwt(clerk_key, sub=b["sub"], email=b["email"])
     resp = TestClient(app, client=EXTERNAL).get(path, headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == 200, resp.text
@@ -260,7 +260,7 @@ def test_verified_jwt_is_scoped_to_its_owner(monkeypatch, clerk_key, two_owners,
 @pytest.mark.parametrize("path", LEGACY_PATHS)
 def test_forged_jwt_for_existing_owner_gets_no_data(monkeypatch, clerk_key, two_owners, path):
     a, _ = two_owners
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     forged = _unsigned_jwt({"sub": a["sub"], "email": a["email"], "iss": CLERK_ISSUER, "exp": 4102444800})
     resp = TestClient(app, client=EXTERNAL).get(path, headers={"Authorization": f"Bearer {forged}"})
     assert resp.status_code == 401
@@ -269,7 +269,7 @@ def test_forged_jwt_for_existing_owner_gets_no_data(monkeypatch, clerk_key, two_
 
 @pytest.mark.parametrize("path", LEGACY_PATHS)
 def test_anonymous_external_sees_nothing_with_data_present(monkeypatch, two_owners, path):
-    monkeypatch.setattr(settings, "trusted_cidrs", "10.10.0.0/16")
+    monkeypatch.setattr(settings, "trusted_cidrs", "198.51.100.0/24")
     resp = TestClient(app, client=EXTERNAL).get(path)
     assert resp.status_code == 401
     assert "Secret" not in resp.text

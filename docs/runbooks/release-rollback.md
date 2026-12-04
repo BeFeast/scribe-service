@@ -62,7 +62,7 @@ docker tag scribe:1.4.1 scribe:current
 ```
 
 Then Apply the `scribe` stack in Dockhand
-(http://10.10.0.13:13090/stacks → scribe → Apply), which recreates the app
+(`http://<dockhand-host>:13090/stacks` → scribe → Apply), which recreates the app
 container against the re-pointed `scribe:current` without a rebuild.
 
 ## Verify
@@ -72,7 +72,7 @@ container against the re-pointed `scribe:current` without a rebuild.
 docker inspect --format '{{.Config.Image}}' scribe
 
 # App is up.
-curl -fsS http://10.10.0.13:13120/healthz
+curl -fsS http://scribe-host:13120/healthz
 ```
 
 Confirm the reported version (UI footer / `/healthz`) matches the rollback

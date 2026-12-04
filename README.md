@@ -266,7 +266,8 @@ The image starts uvicorn with `--no-proxy-headers`, so only scribe reads
 same flag. The same applies to `X-Forwarded-Proto`: scribe honours it (only
 `http`/`https`, the rightmost value) only from a declared proxy, and only to
 pick the scheme of share links when `SCRIBE_PUBLIC_BASE_URL` is still the
-localhost default. **In production, set `SCRIBE_PUBLIC_BASE_URL` explicitly**
+localhost default. The last declared proxy (scribe's TCP peer) must set
+`X-Forwarded-Proto` itself, overwriting any value a client sent. **In production, set `SCRIBE_PUBLIC_BASE_URL` explicitly**
 to the public `https://` origin; share links then never depend on request
 headers.
 

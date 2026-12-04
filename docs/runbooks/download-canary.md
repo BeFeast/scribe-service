@@ -71,13 +71,13 @@ Use this when a recent bump went red.
 4. Open a PR, merge, redeploy:
 
    ```bash
-   ssh god@10.10.0.13 'cd /opt/stacks/scribe/src && git pull && docker compose -f compose.yaml build scribe && docker compose -f compose.yaml up -d scribe'
+   ssh <operator>@scribe-host 'cd /opt/stacks/scribe/src && git pull && docker compose -f compose.yaml build scribe && docker compose -f compose.yaml up -d scribe'
    ```
 
 5. Confirm green:
 
    ```bash
-   curl -s http://10.10.0.13:13120/metrics | grep -E "scribe_download_canary_(status|last_success)"
+   curl -s http://scribe-host:13120/metrics | grep -E "scribe_download_canary_(status|last_success)"
    ```
 
    `scribe_download_canary_status` should flip to `1` within

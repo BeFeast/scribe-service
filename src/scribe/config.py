@@ -463,7 +463,8 @@ class Settings(BaseSettings):
     # paste the key into source or fixtures. `freellmapi_model` is a
     # placeholder; the provider probes GET ${base_url}/models once and falls
     # back to the configured value if discovery is unavailable.
-    freellmapi_base_url: str = "http://10.10.0.13:13032/v1"
+    # Empty by default: the provider is Unavailable until ops set a URL.
+    freellmapi_base_url: str = ""
     freellmapi_api_key: str = ""
     freellmapi_model: str = "gpt-4o-mini"
     freellmapi_timeout_secs: int = 600

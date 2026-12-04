@@ -49,7 +49,7 @@ On a degraded boot, `build_settings()`:
 1. Confirm the state from the running process:
 
    ```bash
-   curl -s http://10.10.0.13:13120/metrics | grep scribe_runtime_config_load_state
+   curl -s http://scribe-host:13120/metrics | grep scribe_runtime_config_load_state
    ```
 
    `state="degraded"` == 1 means Infisical was unreachable at boot.
@@ -79,7 +79,7 @@ On a degraded boot, `build_settings()`:
   back so it re-fetches the overlay:
 
   ```bash
-  ssh god@10.10.0.13 'cd /opt/stacks/scribe/src && docker compose -f compose.yaml restart scribe'
+  ssh <operator>@scribe-host 'cd /opt/stacks/scribe/src && docker compose -f compose.yaml restart scribe'
   ```
 
 - **Credentials wrong**: fix `SCRIBE_INFISICAL_CLIENT_ID` /

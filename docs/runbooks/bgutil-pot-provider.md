@@ -38,7 +38,7 @@ The devbox `/opt/stacks/scribe` stack is adopted by Dockhand; do **not** run
 2. Update `/opt/stacks/scribe/compose.yaml` to include the `scribe-pot`
    service block and the new env var on `scribe` (mirrors the stub in the
    repo `compose.yaml`).
-3. Reconcile via Dockhand (http://10.10.0.13:13090/stacks → scribe → Apply)
+3. Reconcile via Dockhand (`http://<dockhand-host>:13090/stacks` → scribe → Apply)
    or the equivalent `dockhand` CLI verb. The image is pulled, the sidecar
    starts, and scribe is recreated with the new env.
 4. Verify (see below).

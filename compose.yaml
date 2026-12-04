@@ -1,5 +1,5 @@
 # scribe — reference deployment stack. Mirrors the prod stack at
-# /opt/stacks/scribe/compose.yaml on devbox 10.10.0.13 (the file releases are
+# /opt/stacks/scribe/compose.yaml on the runtime host (the file releases are
 # actually rolled through via scripts/release-deploy.sh ->
 # `docker compose --project-directory /opt/stacks/scribe`). Keep this file in
 # sync with that stack so the repo is the source of truth, not the host. Do
@@ -175,7 +175,7 @@ volumes:
 networks:
   # Pin the implicit project network (scribe_default) subnet so the
   # scribe-backups sidecar IP stays inside SCRIBE_TRUSTED_CIDRS
-  # (10.10.0.0/16,172.29.0.0/16) across stack recreates — otherwise a
+  # (LAN CIDR + 172.29.0.0/16) across stack recreates — otherwise a
   # docker-assigned drift would 401 the .md export again. See issue #300.
   default:
     ipam:

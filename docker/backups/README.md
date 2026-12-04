@@ -40,7 +40,7 @@ services:
 
 If scribe runs on the same compose network, `SCRIBE_BASE_URL=http://scribe:8000`
 just works. From another network, point it at the published port
-(`http://10.10.0.13:13120`).
+(e.g. `http://scribe-host:13120`).
 
 ## Manual run
 
