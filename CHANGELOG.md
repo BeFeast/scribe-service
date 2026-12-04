@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.29.4] - 2026-12-04
+
+_Bump: patch_
+
+- fix(auth): require auth and owner scoping on /classic and /feed.xml (#508)
+
 ## [v0.29.3] - 2026-12-04
 
 _Bump: patch_
