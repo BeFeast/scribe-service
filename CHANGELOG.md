@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.29.2] - 2026-12-04
+
+_Bump: patch_
+
+- Require an active Scribe admin for operator routes (#507)
+
 ## [v0.29.1] - 2026-12-04
 
 _Bump: patch_
