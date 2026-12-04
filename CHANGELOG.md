@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.29.3] - 2026-12-04
+
+_Bump: patch_
+
+- fix(auth): never derive client IP from X-Forwarded-For without trusted proxies (#506)
+
 ## [v0.29.2] - 2026-12-04
 
 _Bump: patch_
