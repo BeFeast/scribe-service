@@ -124,13 +124,13 @@ function ScribeApp() {
 				<MobileTranscriptDetail
 					id={route.params.id}
 					navigate={navigateDesign}
-					onRefresh={runtime.refreshCore}
+					onRefresh={runtime.refreshTranscript}
 				/>
 			) : (
 				<TranscriptDetail
 					id={route.params.id}
 					navigate={navigateDesign}
-					onRefresh={runtime.refreshCore}
+					onRefresh={runtime.refreshTranscript}
 				/>
 			);
 			break;

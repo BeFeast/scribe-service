@@ -58,15 +58,23 @@ export function useScribeRuntime(auth, route) {
 		wasSignedIn.current = auth.signedIn;
 	}, [auth.bootstrap, auth.signedIn, refreshCore]);
 
+	// Detail polling runs only while the transcript's summary is still being
+	// generated and stops once the state is terminal; an explicit refresh
+	// (e.g. after "Generate summary") bumps the nonce and starts it again.
+	const [transcriptRefreshNonce, setTranscriptRefreshNonce] = React.useState(0);
 	React.useEffect(() => {
 		if (route.page !== "transcript" || route.params.id === undefined) {
 			setCurrentTranscript({ loading: false, error: null, value: null });
 			return;
 		}
-		setCurrentTranscript({ loading: true, error: null, value: null });
-		const loop = createPollLoop({
-			fn: (signal) => refreshTranscript(auth, route.params.id, signal, setCurrentTranscript),
-			interval: 5000,
+		const id = route.params.id;
+		setCurrentTranscript((previous) =>
+			previous.value?.id === id ? previous : { loading: true, error: null, value: null },
+		);
+		const loop = createTranscriptPoll({
+			auth,
+			id,
+			setTranscript: setCurrentTranscript,
 			isHidden: () => document.hidden,
 			setTimeout: (handler, ms) => window.setTimeout(handler, ms),
 			clearTimeout: (handle) => window.clearTimeout(handle),
@@ -78,7 +86,7 @@ export function useScribeRuntime(auth, route) {
 			loop.stop();
 			document.removeEventListener("visibilitychange", onVisibilityChange);
 		};
-	}, [auth, route.page, route.params.id]);
+	}, [auth, route.page, route.params.id, transcriptRefreshNonce]);
 
 	React.useEffect(() => {
 		if (route.page !== "job" || route.params.id === undefined) {
@@ -202,6 +210,10 @@ export function useScribeRuntime(auth, route) {
 			const controller = new AbortController();
 			void refreshCore(controller.signal);
 		},
+		refreshTranscript: () => {
+			setTranscriptRefreshNonce((value) => value + 1);
+			void refreshCore(new AbortController().signal);
+		},
 		refreshJob: async (id, signal) => {
 			const job = adaptJob(await fetchJson(auth, "/jobs/" + id, signal));
 			if (!signal?.aborted) setCurrentJob({ loading: false, error: null, value: job });
@@ -315,8 +327,36 @@ function parseLogLine(raw) {
 export async function refreshTranscript(auth, id, signal, setTranscript) {
 	try {
 		const body = await fetchJson(auth, "/transcripts/" + id, signal);
-		if (!signal.aborted) setTranscript({ loading: false, error: null, value: adaptTranscript(body) });
+		if (signal.aborted) return undefined;
+		const value = adaptTranscript(body);
+		setTranscript({ loading: false, error: null, value });
+		return { ok: true, value };
 	} catch (error) {
-		if (!signal.aborted) setTranscript((previous) => ({ ...previous, loading: false, error: messageOf(error) }));
+		if (signal.aborted) return undefined;
+		setTranscript((previous) => ({ ...previous, loading: false, error: messageOf(error) }));
+		return { ok: false, transient: !(error instanceof HttpError) || isTransientFetchError(error) };
 	}
+}
+
+// Keep polling while a job is still producing this transcript's summary
+// (or the last attempt hit a transient error); stop on any terminal state:
+// ready, failed, not_requested, unavailable, or a non-retryable HTTP error.
+export function shouldKeepPollingTranscript(result) {
+	if (result === undefined) return true;
+	if (!result.ok) return result.transient;
+	return result.value?.summary_state === "generating";
+}
+
+export function createTranscriptPoll({ auth, id, setTranscript, interval = 5000, isHidden, setTimeout, clearTimeout }) {
+	const loop = createPollLoop({
+		fn: async (signal) => {
+			const result = await refreshTranscript(auth, id, signal, setTranscript);
+			if (!signal.aborted && !shouldKeepPollingTranscript(result)) loop.stop();
+		},
+		interval,
+		isHidden,
+		setTimeout,
+		clearTimeout,
+	});
+	return loop;
 }
