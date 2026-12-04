@@ -235,8 +235,8 @@ export function useScribeRuntime(auth, route) {
 	};
 }
 
-export async function fetchJson(auth, url, signal, init = {}) {
-	const response = await auth.protectedFetch(url, { cache: "no-store", signal, ...init });
+export async function fetchJson(auth, url, signal, init = {}, request = auth.protectedFetch) {
+	const response = await request(url, { cache: "no-store", signal, ...init });
 	if (response.status === 401 || response.status === 403) auth.maybeAutoSignIn();
 	if (!response.ok) throw new HttpError(response.status, await responseMessage(response));
 	return response.json();
