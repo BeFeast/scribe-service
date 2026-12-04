@@ -5,7 +5,7 @@
     "verify:scribe": "node verify.mjs"
   },
   "devDependencies": {
-    "playwright-core": "1.65.1",
+    "playwright-core": "1.65.2",
     "yaml": "2.9.1"
   }
 }

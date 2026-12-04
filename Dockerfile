@@ -1,10 +1,10 @@
-# syntax=docker/dockerfile:1.6
+# syntax=docker/dockerfile:1.29
 # scribe — YouTube download + ffmpeg + codex summary + HTTP API/web UI.
 # Vast GPU whisper transcription happens out-of-process; this image only
 # needs the local-pipeline tools (yt-dlp, ffmpeg, deno for EJS, codex CLI)
 # plus the scribe Python package.
 
-FROM oven/bun:1.3.14 AS spa-builder
+FROM oven/bun:1.4.5 AS spa-builder
 
 WORKDIR /app/web/spa
 COPY web/spa/package.json web/spa/bun.lock ./
