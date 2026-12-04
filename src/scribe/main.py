@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import SQLAlchemyError
 
 from scribe import __version__
+from scribe.alerts import alerts_configured, log_alert_channel_state
 from scribe.api.routes import router as api_router
 from scribe.config import settings
 from scribe.obs import ops as ops_helpers
@@ -38,6 +39,7 @@ async def lifespan(app: FastAPI):
         settings.runtime_overlay()
     except (SQLAlchemyError, ValueError):
         log.exception("runtime config overlay failed")
+    log_alert_channel_state()
     if settings.auth_test_mode:
         log.warning("auth test mode is enabled; test identity headers can impersonate local users")
     threads = []
@@ -144,7 +146,13 @@ def healthz() -> dict:
     """Fast liveness probe — the process is up and serving. Unconditional `ok`
     so orchestrators only restart on crash/restart, not on a flaky dependency.
     Use `/readyz` for the deep readiness check that verifies subsystems."""
-    return {"status": "ok", "service": "scribe", "version": app.version}
+    return {
+        "status": "ok",
+        "service": "scribe",
+        "version": app.version,
+        # #477: a dead operator alert channel is visible without a probe.
+        "alerts_configured": alerts_configured(),
+    }
 
 
 @app.get("/readyz", tags=["ops"])

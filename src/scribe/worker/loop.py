@@ -33,6 +33,7 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
+from scribe import alerts
 from scribe.api import cookie_jar
 from scribe.api.routes import render_job_view, transition_job_status
 from scribe.config import settings
@@ -213,6 +214,14 @@ def _set_job_status(session, job: Job, status: JobStatus) -> None:
                 extra={"job_id": job.id, "vast_instance_id": job.vast_instance_id},
             )
     transition_job_status(session, job, status)
+    _observe_terminal(job, status)
+
+
+def _observe_terminal(job: Job, status: JobStatus) -> None:
+    """Feed a worker-driven terminal transition into the failure-streak alert
+    (#477). Operator cancels go through the API and are not counted."""
+    if status in (JobStatus.failed, JobStatus.done):
+        alerts.observe_job_terminal(job.id, failed=status == JobStatus.failed, error=job.error)
 
 
 def _record_vast_instance_created(job_id: int, instance_id: int, session_factory=SessionLocal) -> None:
@@ -426,6 +435,7 @@ def recover_interrupted_jobs(session) -> int:
                 },
             )
             transition_job_status(session, job, JobStatus.failed)
+            _observe_terminal(job, JobStatus.failed)
             continue
         log.warning(
             "requeueing interrupted job",

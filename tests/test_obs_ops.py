@@ -152,7 +152,7 @@ def test_backup_heartbeat_fresh(tmp_path, monkeypatch):
     assert payload["age_seconds"] < 5
 
 
-def test_system_rollcall_returns_six_entries(monkeypatch):
+def test_system_rollcall_returns_core_entries(monkeypatch):
     """The rollcall must include the six labels documented in the issue."""
     # Force the Postgres probe to fail without touching a real DB; the other
     # probes are pure-Python or read gauges, so the rollcall stays offline.
@@ -169,6 +169,7 @@ def test_system_rollcall_returns_six_entries(monkeypatch):
         "Vast.ai",
         "Chhoto shortlinks",
         "codex CLI",
+        "Operator alerts",
     ]
     # Postgres probe degrades to warn because the stub raised.
     pg = next(item for item in rollcall if item["label"] == "Postgres")

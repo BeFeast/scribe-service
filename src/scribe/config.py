@@ -501,6 +501,9 @@ class Settings(BaseSettings):
     # token revoked, summarizer down). Both must be set to enable.
     admin_telegram_bot_token: str = ""
     admin_telegram_chat_id: str = ""
+    # Operator alert after this many consecutive failed jobs (#477); one
+    # recovery message on the next done job. 0 disables the streak alert.
+    alert_job_failure_streak: int = 3
 
     # Consumer-facing Telegram media ingestion (#417). When a Telegram user
     # sends media too large for the bot's inline download path, the integration

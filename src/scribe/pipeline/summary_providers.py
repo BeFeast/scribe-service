@@ -47,6 +47,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
+from scribe.alerts import breaker_listener
 from scribe.config import Settings
 from scribe.config import settings as default_settings
 from scribe.obs import metrics
@@ -177,6 +178,9 @@ class CircuitBreaker:
         self._tripped_until: float = 0.0
         self._trial_in_progress: bool = False
         self._outcomes: deque[tuple[float, str]] = deque(maxlen=self.threshold)
+        # Optional `(breaker, old_state, new_state, outcome)` callback, run
+        # outside the lock after `record()` changes the state (#477 alerts).
+        self.on_transition: Callable[[CircuitBreaker, str, str, str], None] | None = None
 
     @property
     def state(self) -> str:
@@ -227,24 +231,32 @@ class CircuitBreaker:
         closed, anything else → tripped, cooldown restarts).
         """
         with self._lock:
-            now = _now()
-            self._outcomes.append((now, outcome))
+            old = self._state
+            self._record_locked(outcome, mode=mode)
+            new = self._state
+        listener = self.on_transition
+        if listener is not None and new != old:
+            listener(self, old, new, outcome)
 
-            if mode == "trial":
-                self._trial_in_progress = False
-                if outcome == "success":
-                    self._state = _STATE_CLOSED
-                else:
-                    self._state = _STATE_TRIPPED
-                    self._tripped_until = now + self.cooldown_secs
-                return
+    def _record_locked(self, outcome: str, *, mode: str) -> None:
+        now = _now()
+        self._outcomes.append((now, outcome))
 
-            if outcome in _TRIP_RELEVANT_OUTCOMES and len(self._outcomes) >= self.threshold:
-                cutoff = now - self.window_secs
-                recent = list(self._outcomes)[-self.threshold :]
-                if all(ts >= cutoff and oc in _TRIP_RELEVANT_OUTCOMES for ts, oc in recent):
-                    self._state = _STATE_TRIPPED
-                    self._tripped_until = now + self.cooldown_secs
+        if mode == "trial":
+            self._trial_in_progress = False
+            if outcome == "success":
+                self._state = _STATE_CLOSED
+            else:
+                self._state = _STATE_TRIPPED
+                self._tripped_until = now + self.cooldown_secs
+            return
+
+        if outcome in _TRIP_RELEVANT_OUTCOMES and len(self._outcomes) >= self.threshold:
+            cutoff = now - self.window_secs
+            recent = list(self._outcomes)[-self.threshold :]
+            if all(ts >= cutoff and oc in _TRIP_RELEVANT_OUTCOMES for ts, oc in recent):
+                self._state = _STATE_TRIPPED
+                self._tripped_until = now + self.cooldown_secs
 
 
 _breakers: dict[str, CircuitBreaker] = {}
@@ -267,6 +279,7 @@ def get_breaker(name: str) -> CircuitBreaker:
                 threshold=default_settings.summary_breaker_threshold,
                 cooldown_secs=default_settings.summary_breaker_cooldown_secs,
             )
+            breaker.on_transition = breaker_listener("summary")
             _breakers[name] = breaker
             metrics.summary_provider_state.labels(provider=name).set(
                 _STATE_VALUES[breaker.state]

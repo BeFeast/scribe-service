@@ -2225,6 +2225,21 @@ async def resummarize(
     return _brief(t)
 
 
+@router.post("/admin/alerts/test")
+def admin_test_alert(_actor: Actor = Depends(require_admin_actor)) -> dict:
+    """Send one test message to the operator alert channel (#477).
+
+    Synchronous so the caller sees whether Telegram accepted it. `sent` is
+    false when the channel is not configured or delivery failed (details in
+    the service log)."""
+    from scribe import __version__
+    from scribe.alerts import alerts_configured, send_admin_alert
+
+    configured = alerts_configured()
+    sent = send_admin_alert(f"Scribe test alert (v{__version__}): operator channel works.")
+    return {"alerts_configured": configured, "sent": sent}
+
+
 @router.post("/admin/jobs/{job_id}/cancel", response_model=JobView)
 def admin_cancel_job(
     job_id: int,

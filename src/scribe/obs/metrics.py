@@ -339,6 +339,19 @@ runtime_config_load_state = Gauge(
 )
 
 
+# Operator alert channel (#477). 1 = admin Telegram channel configured; 0 =
+# every `send_admin_alert` is suppressed to the log only.
+alerts_configured = Gauge(
+    "scribe_alerts_configured",
+    "1 when the admin Telegram alert channel is configured, else 0.",
+)
+admin_alerts_total = Counter(
+    "scribe_admin_alerts_total",
+    "Operator alerts by outcome: sent, suppressed (channel not configured), failed (delivery error).",
+    labelnames=("outcome",),
+)
+
+
 def gauge_value(g: Gauge) -> float:
     """Read the current value of an unlabelled Gauge using prometheus_client's
     public `Collector.collect()` surface. We use this in place of touching the

@@ -509,3 +509,31 @@ def test_enforce_authorized_party_skips_without_config_or_azp(monkeypatch):
     auth_module._enforce_authorized_party({"azp": "https://anything.example"})
     monkeypatch.setattr(settings, "auth_clerk_authorized_parties", "https://scribe.oklabs.uk")
     auth_module._enforce_authorized_party({})
+
+
+def test_admin_test_alert_requires_admin_and_reports_delivery(db_session, monkeypatch):
+    """#477: POST /admin/alerts/test sends one operator message for admins only."""
+    from scribe import alerts
+
+    _clear_auth(db_session)
+    monkeypatch.setattr(settings, "auth_test_mode", True)
+    _seed_user(db_session, email="user@example.test", subject="user_regular", role="user")
+    _seed_user(db_session, email="admin@example.test", subject="user_admin", role="admin")
+    sent: list[str] = []
+    monkeypatch.setattr(alerts.settings, "admin_telegram_bot_token", "abc")
+    monkeypatch.setattr(alerts.settings, "admin_telegram_chat_id", "123")
+    monkeypatch.setattr(alerts, "send_admin_alert", lambda text: sent.append(text) or True)
+
+    def headers(subject: str, email: str) -> dict:
+        return _external_headers({"X-Scribe-Test-Clerk-Sub": subject, "X-Scribe-Test-Email": email})
+
+    with _client(db_session) as client:
+        denied = client.post("/admin/alerts/test", headers=headers("user_regular", "user@example.test"))
+        allowed = client.post("/admin/alerts/test", headers=headers("user_admin", "admin@example.test"))
+    app.dependency_overrides.pop(routes_module.get_session, None)
+
+    assert denied.status_code == 403
+    assert allowed.status_code == 200
+    assert allowed.json() == {"alerts_configured": True, "sent": True}
+    assert len(sent) == 1
+    assert sent[0].startswith("Scribe test alert (v")

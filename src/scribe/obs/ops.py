@@ -223,6 +223,15 @@ def _probe_elevenlabs() -> tuple[str, Status]:
     return f"{sub.remaining}/{sub.limit} credits left ({share:.0%}), resets {resets}", status
 
 
+def _probe_alerts() -> tuple[str, Status]:
+    """Operator alert channel (#477): configured or log-only."""
+    from scribe.alerts import alerts_configured
+
+    if alerts_configured():
+        return "admin Telegram channel configured", "ok"
+    return "not configured · alerts go to the log only", "warn"
+
+
 def _system_rollcall() -> list[dict]:
     """Best-effort probe of each external dependency. Each entry is
     `{"label": str, "value": str, "status": "ok|warn|err"}`; probe failures
@@ -235,6 +244,7 @@ def _system_rollcall() -> list[dict]:
         _probe("Vast.ai", _probe_vast),
         _probe("Chhoto shortlinks", _probe_chhoto),
         _probe("codex CLI", _probe_codex),
+        _probe("Operator alerts", _probe_alerts),
     ]
     if "elevenlabs" in settings.transcribe_providers:
         rollcall.append(_probe("ElevenLabs credits", _probe_elevenlabs))

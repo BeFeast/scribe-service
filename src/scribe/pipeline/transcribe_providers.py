@@ -51,7 +51,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
-from scribe.alerts import send_admin_alert
+from scribe.alerts import breaker_listener, send_admin_alert
 from scribe.config import Settings
 from scribe.config import settings as default_settings
 from scribe.obs import metrics
@@ -214,6 +214,7 @@ def get_breaker(name: str) -> CircuitBreaker:
             threshold=default_settings.transcribe_breaker_threshold,
             cooldown_secs=default_settings.transcribe_breaker_cooldown_secs,
         )
+        breaker.on_transition = breaker_listener("transcribe")
         _breakers[name] = breaker
         metrics.transcribe_provider_state.labels(provider=name).set(
             _STATE_VALUES[breaker.state]
