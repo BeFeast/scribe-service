@@ -187,6 +187,25 @@ class CircuitBreaker:
         with self._lock:
             return self._state
 
+    def skip_wait(self) -> float | None:
+        """How long the next `acquire()` would keep returning `skip`.
+
+        None when the next caller would be let through (closed, half_open
+        with no trial running, or tripped with its cooldown over). Otherwise
+        the seconds left on a running cooldown, or 0.0 while another caller
+        holds the half_open trial (when that trial ends is unknown).
+        Read-only: unlike `acquire()`, it never moves the breaker to
+        `half_open` or claims the trial, so callers outside the chain can
+        poll it safely.
+        """
+        with self._lock:
+            if self._state == _STATE_TRIPPED:
+                left = self._tripped_until - _now()
+                return left if left > 0 else None
+            if self._state == _STATE_HALF_OPEN and self._trial_in_progress:
+                return 0.0
+            return None
+
     def acquire(self) -> str:
         """Decide whether the next call is allowed.
 

@@ -222,6 +222,50 @@ def get_breaker(name: str) -> CircuitBreaker:
     return breaker
 
 
+def chain_wait_seconds(names: list[str], *, trial_wait_secs: float) -> float | None:
+    """Seconds until the chain `names` may serve again, when it cannot now.
+
+    Returns None when the chain is empty or the next run would call at least
+    one provider: its breaker is `closed` (or was never created), `half_open`
+    with the trial free, or `tripped` with the cooldown over. Otherwise every
+    provider would be skipped, and the result is the earliest moment one of
+    them might take a call: the remaining cooldown of a tripped breaker, or
+    `trial_wait_secs` for a breaker whose half_open trial another job holds
+    (the trial's end is unknown, so the caller checks back after a backoff).
+    Read-only; it never creates a breaker or claims a trial.
+    """
+    if not names:
+        return None
+    waits: list[float] = []
+    for name in names:
+        breaker = _breakers.get(name)
+        if breaker is None:
+            return None
+        wait = breaker.skip_wait()
+        if wait is None:
+            return None
+        waits.append(wait if wait > 0 else float(trial_wait_secs))
+    return min(waits)
+
+
+def chain_wait_for_settings(settings: Settings = default_settings) -> float | None:
+    """`chain_wait_seconds` for the configured chain and trial backoff."""
+    return chain_wait_seconds(
+        settings.transcribe_providers,
+        trial_wait_secs=settings.transcribe_recovery_trial_wait_secs,
+    )
+
+
+def chain_skipped_entirely(exc: TranscribeChainError) -> bool:
+    """True when `exc` ended a run in which no provider was called at all:
+    every attempt was a breaker skip (tripped, or a trial held elsewhere)."""
+    return (
+        exc.reason == "chain_exhausted"
+        and bool(exc.attempts)
+        and all(outcome == "skipped_tripped" for _, outcome in exc.attempts)
+    )
+
+
 def _reset_breakers_for_test() -> None:
     """Drop all in-process breakers. Test-only helper."""
     _breakers.clear()

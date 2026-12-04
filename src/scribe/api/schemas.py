@@ -326,6 +326,9 @@ class JobView(BaseModel):
     started_at: dt.datetime | None = None
     elapsed_s: int | None = None
     stages: dict[str, JobStageView] | None = None
+    # Queued job the worker will not claim before this time (#478): an
+    # operator retry delayed until the transcription breakers cool down.
+    not_before: dt.datetime | None = None
 
 
 class PromptVersionView(BaseModel):
@@ -417,6 +420,10 @@ class FailedJobView(BaseModel):
     error: str | None = None
     failed_at: dt.datetime
     stages: dict[str, JobStageView]
+    # Set while every transcription provider's breaker is tripped (#478): a
+    # retry now is queued but not run before this time.
+    retry_not_before: dt.datetime | None = None
+    retry_after_seconds: int | None = None
 
 
 class RecentFailuresResponse(BaseModel):

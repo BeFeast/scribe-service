@@ -167,6 +167,14 @@ def test_alembic_full_chain_on_fresh_db(fresh_db_url):
             "revision f6a7b8c9d012 likely silent-noop'd"
         )
         assert "owner_id" in jobs_cols, "jobs.owner_id missing after auth ownership migration"
+        assert "not_before" in jobs_cols, (
+            "jobs.not_before missing after upgrade head — "
+            "revision o9p0q1r2s012 likely silent-noop'd"
+        )
+        assert "defer_deadline" in jobs_cols, (
+            "jobs.defer_deadline missing after upgrade head — "
+            "revision o9p0q1r2s012 likely silent-noop'd"
+        )
 
         transcripts_cols = _column_names(eng, "transcripts")
         assert "vast_cost" in transcripts_cols, (

@@ -94,6 +94,9 @@ export function adaptFailure(row) {
 			new Date().toISOString(),
 		updated_at: row.updated_at ?? row.failed_at ?? new Date().toISOString(),
 		source: row.source ?? row.source_label ?? "manual",
+		// Set while every transcription provider is cooling down (#478): a
+		// retry now is queued but the worker holds it until this time.
+		retry_not_before: row.retry_not_before ?? null,
 	};
 }
 

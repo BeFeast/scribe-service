@@ -286,6 +286,16 @@ class Settings(BaseSettings):
     transcribe_breaker_threshold: int = 2
     transcribe_breaker_cooldown_secs: int = 600
 
+    # Operator recoveries while the transcription chain cannot serve (#478).
+    # A recovery that would only meet skipped providers goes back to the
+    # queue (`jobs.not_before`) instead of failing: until the earliest
+    # cooldown end, or for `trial_wait` seconds while another job holds a
+    # provider's half-open trial. `max_wait` caps the total time a recovery
+    # may be deferred, counted from the retry; after it the job runs and
+    # fails as before.
+    transcribe_recovery_trial_wait_secs: int = 60
+    transcribe_recovery_max_wait_secs: int = 3600
+
     # OpenAI hosted transcription fallback ("openai" provider). Opt-in: empty
     # api key leaves the provider permanently unavailable so it never bills
     # silently. Cost-capped per job from the audio duration (whisper-1 is
@@ -726,6 +736,22 @@ class Settings(BaseSettings):
         if isinstance(value, list):
             return [str(p).strip().lower() for p in value if str(p).strip()]
         raise ValueError("transcribe_providers must be a list or comma-separated string")
+
+    @field_validator("transcribe_recovery_trial_wait_secs")
+    @classmethod
+    def _validate_recovery_trial_wait(cls, value: int) -> int:
+        # 0 or negative would requeue a recovery with not_before <= now while
+        # another job holds the half-open trial: a tight claim/requeue loop.
+        if value <= 0:
+            raise ValueError("SCRIBE_TRANSCRIBE_RECOVERY_TRIAL_WAIT_SECS must be > 0")
+        return value
+
+    @field_validator("transcribe_recovery_max_wait_secs")
+    @classmethod
+    def _validate_recovery_max_wait(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("SCRIBE_TRANSCRIBE_RECOVERY_MAX_WAIT_SECS must be >= 0")
+        return value
 
     @field_validator("trusted_cidrs")
     @classmethod

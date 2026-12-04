@@ -309,6 +309,10 @@ function adaptLogLine(line) {
   const color = line.lvl === "ERROR" ? "var(--err)" : line.lvl === "WARNING" ? "var(--warn)" : "var(--fg-soft)";
   return { t: ts, tag, msg: line.msg || JSON.stringify(line), color };
 }
+function fmtClock(iso) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
 function currentT() {
   return new Date().toISOString().slice(11,19);
 }
@@ -333,6 +337,9 @@ export function FailureRow({ f, navigate, onRetryJob, onDeleteJob }) {
         <div className="err-title">{f.title}</div>
         <div className="err-msg">{f.error}</div>
         <div className="err-meta">job_id {f.id} · {fmtRelative(f.failed_at)} · via {f.source}</div>
+        {f.retry_not_before && (
+          <div className="err-meta">providers cooling down · a retry runs at {fmtClock(f.retry_not_before)}</div>
+        )}
         {state.error && <div className="err-meta" style={{color: "var(--err)"}}>{state.error}</div>}
       </div>
       <div className="row" style={{gap: 6}}>

@@ -13,6 +13,7 @@ import html
 import importlib.metadata
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -106,14 +107,14 @@ from scribe.db.models import (
     TranscriptShareLink,
     User,
 )
-from scribe.db.query import escape_like
+from scribe.db.query import escape_like, recovery_needs_transcription
 from scribe.db.session import SessionLocal
 from scribe.db.titles import normalize_transcript_title
 from scribe.obs import metrics
 from scribe.obs import ops as ops_helpers
 from scribe.obs.correlation import request_correlation_id
 from scribe.obs.live_logs import job_log_buffer
-from scribe.pipeline import ffmpeg, media_store, prompts, summarizer, uploads
+from scribe.pipeline import ffmpeg, media_store, prompts, summarizer, transcribe_providers, uploads
 from scribe.pipeline.downloader import initial_video_key, parse_youtube_video_id
 from scribe.pipeline.frontmatter_inject import inject_author_frontmatter
 from scribe.pipeline.segments import speaker_count
@@ -543,6 +544,7 @@ def render_job_view(session: Session, job: Job) -> JobView:
         else job.created_at,
         elapsed_s=max(0, int((now - job.created_at).total_seconds())),
         stages=_stage_views(job, events),
+        not_before=job.not_before if job.status == JobStatus.queued else None,
     )
 
 
@@ -1585,6 +1587,22 @@ def api_jobs_recent_failures(
     if not jobs:
         return RecentFailuresResponse(jobs=[])
 
+    # The breaker state is process-wide, but only rows whose retry will need
+    # transcription (no reusable partial transcript) are delayed by it.
+    chain_wait_s = transcribe_providers.chain_wait_for_settings(settings)
+    if chain_wait_s is not None:
+        # Same cap as admin_retry_job: a retry is never delayed past its deadline.
+        chain_wait_s = min(chain_wait_s, settings.transcribe_recovery_max_wait_secs)
+    retry_not_before = (
+        dt.datetime.now(dt.UTC) + dt.timedelta(seconds=chain_wait_s)
+        if chain_wait_s is not None
+        else None
+    )
+    delayed_retry_ids = (
+        {job.id for job in jobs if recovery_needs_transcription(session, job)}
+        if chain_wait_s is not None
+        else set()
+    )
     events_by_job = _job_stage_events(session, [job.id for job in jobs])
     video_ids = {job.video_id for job in jobs}
     transcripts = session.scalars(
@@ -1609,6 +1627,10 @@ def api_jobs_recent_failures(
                 error=job.error,
                 failed_at=job.updated_at,
                 stages=_stage_views(job, events_by_job[job.id]),
+                retry_not_before=retry_not_before if job.id in delayed_retry_ids else None,
+                retry_after_seconds=(
+                    math.ceil(chain_wait_s) if job.id in delayed_retry_ids else None
+                ),
             )
             for job in jobs
         ]
@@ -2295,6 +2317,22 @@ def admin_retry_job(
     points operators at the recovery; `done` jobs are left untouched because
     callers (and webhook consumers) treat `error != null` on a terminal row as
     a failure indicator — see `resummarize` which clears `error` on promotion.
+
+    Transcription chain that cannot serve (#478): when the recovery will need
+    transcription (no reusable partial transcript, the same check the worker
+    makes before downloading) and every provider in
+    `settings.transcribe_providers` would be skipped — breaker tripped with
+    its cooldown running, or a half-open trial held by another job — the
+    recovery job is still created (201) but with `not_before` set to the
+    earliest moment a provider may take a call, and the worker does not claim
+    it before then. A recovery that only re-runs the summary is queued at
+    once. Every recovery also gets `defer_deadline` (now +
+    `transcribe_recovery_max_wait_secs`): until then, a worker that finds the
+    chain still unable to serve (a cooldown extended after this call, or a
+    trial taken by a sibling recovery) puts the job back in the queue instead
+    of failing it. A delayed recovery is a queued job, so the active-twin
+    check below rejects a second retry with 409 naming the pending job, and
+    the source job's `recovered as job N` marker is kept.
     """
     # SELECT ... FOR UPDATE serialises concurrent retries of the same row, so
     # two simultaneous calls can't both pass the status check and queue twin
@@ -2322,13 +2360,31 @@ def admin_retry_job(
         .order_by(Job.id.desc())
     )
     if active is not None:
+        delayed = ""
+        if active.not_before is not None and active.not_before > dt.datetime.now(dt.UTC):
+            delayed = f", pending until {active.not_before.isoformat()}"
         raise HTTPException(
             status_code=409,
             detail=(
                 f"video_id {job.video_id} already has active job {active.id} "
-                f"({active.status.value}); cannot fork while in flight."
+                f"({active.status.value}{delayed}); cannot fork while in flight."
             ),
         )
+
+    now = dt.datetime.now(dt.UTC)
+    chain_wait_s = (
+        transcribe_providers.chain_wait_for_settings(settings)
+        if recovery_needs_transcription(session, job)
+        else None
+    )
+    defer_deadline = now + dt.timedelta(seconds=settings.transcribe_recovery_max_wait_secs)
+    # Never park a recovery past its deadline: at the deadline the worker must
+    # be able to claim it and take the terminal path.
+    not_before = (
+        min(now + dt.timedelta(seconds=chain_wait_s), defer_deadline)
+        if chain_wait_s is not None
+        else None
+    )
 
     # retry-bypass: this is an explicit operator recovery, not a fresh user
     # submission, so the daily Vast spend cap (enforced in create_job) is
@@ -2340,6 +2396,8 @@ def admin_retry_job(
         owner_subject=job.owner_subject, owner_email=job.owner_email,
         owner_display_name=job.owner_display_name,
         owner_id=job.owner_id,
+        not_before=not_before,
+        defer_deadline=defer_deadline,
     )
     session.add(new_job)
     session.flush()
@@ -2354,10 +2412,17 @@ def admin_retry_job(
 
     session.commit()
     metrics.job_status_transitions.labels(status=JobStatus.queued.value).inc()
+    if not_before is not None:
+        log.info(
+            "admin retry delayed: no transcription provider can serve",
+            extra={"job_id": new_job.id, "source_job_id": job.id,
+                   "not_before": not_before.isoformat()},
+        )
     return JobView(
         job_id=new_job.id, url=new_job.url, video_id=new_job.video_id,
         **_source_fields(new_job.url),
         status=new_job.status.value, callback_url=new_job.callback_url,
+        not_before=new_job.not_before,
     )
 
 

@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import sessionmaker
 
 from scribe import alerts
@@ -38,6 +38,7 @@ from scribe.api import cookie_jar
 from scribe.api.routes import render_job_view, transition_job_status
 from scribe.config import settings
 from scribe.db.models import Job, JobStageEvent, JobStatus, Transcript
+from scribe.db.query import find_partial_transcript as _find_partial_transcript
 from scribe.db.session import SessionLocal
 from scribe.db.titles import normalize_transcript_title
 from scribe.obs import metrics
@@ -392,10 +393,18 @@ def retry_pending_archives(session, *, limit: int = 3) -> int:
 
 
 def _claim_next_job(session) -> Job | None:
-    """Atomically claim one queued job (FOR UPDATE SKIP LOCKED), set downloading."""
+    """Atomically claim one queued job (FOR UPDATE SKIP LOCKED), set downloading.
+
+    Jobs whose `not_before` is still in the future (a recovery delayed until
+    the transcription breakers cool down, #478) are left queued for a later
+    tick.
+    """
     job = session.scalar(
         select(Job)
-        .where(Job.status == JobStatus.queued)
+        .where(
+            Job.status == JobStatus.queued,
+            or_(Job.not_before.is_(None), Job.not_before <= datetime.now(UTC)),
+        )
         .order_by(Job.id)
         .limit(1)
         .with_for_update(skip_locked=True)
@@ -490,26 +499,6 @@ def recover_interrupted_jobs(session) -> int:
     if not jobs and not archiving_jobs:
         session.commit()
     return len(jobs) + len(archiving_jobs)
-
-
-def _find_partial_transcript(
-    session,
-    video_id: str,
-    owner_subject: str | None = None,
-    owner_id: int | None = None,
-) -> Transcript | None:
-    """Return the most recent partial transcript (whisper done, summary missing)
-    for this video_id, or None."""
-    stmt = select(Transcript).where(
-        Transcript.video_id == video_id,
-        Transcript.summary_md.is_(None),
-        Transcript.acceptance_run_id.is_(None),
-    )
-    if owner_id is not None:
-        stmt = stmt.where(Transcript.owner_id == owner_id)
-    if owner_subject:
-        stmt = stmt.where(Transcript.owner_subject == owner_subject)
-    return session.scalar(stmt.order_by(Transcript.id.desc()))
 
 
 def _find_done_transcript(
@@ -760,6 +749,51 @@ def _make_job_tmpdir(temp_dir: str, job_log: logging.LoggerAdapter) -> Path:
         return Path(tempfile.mkdtemp(prefix="scribe-job-", dir=system_temp))
 
 
+def _recovery_defer_until(job: Job, *, chain_skipped: bool = False) -> datetime | None:
+    """When to run a recovery job again instead of failing it now (#478).
+
+    Only operator recoveries carry `defer_deadline`. While the transcription
+    chain cannot serve (every breaker tripped, or a half-open trial held by
+    another job), such a job goes back to the queue until the earliest moment
+    a provider may take a call. `chain_skipped` marks a run whose providers
+    were all skipped just now; if the breakers already allow a call again
+    (the trial ended meanwhile), the job is requeued for immediate pickup.
+    Returns None, meaning "run (or fail) as usual", for non-recovery jobs,
+    when a provider can serve, or when the next run would fall after the
+    deadline: the deferral is capped, so a chain that never recovers still
+    ends in the usual `chain_exhausted` failure.
+    """
+    deadline = job.defer_deadline
+    if deadline is None:
+        return None
+    wait = transcribe_providers.chain_wait_for_settings(settings)
+    if wait is None:
+        if not chain_skipped:
+            return None
+        wait = 0.0
+    run_at = datetime.now(UTC) + timedelta(seconds=wait)
+    if run_at >= deadline:
+        return None
+    return run_at
+
+
+def _defer_job(session, job: Job, run_at: datetime, job_log) -> None:
+    """Put a claimed recovery back in the queue until `run_at`.
+
+    Not a terminal transition: no webhook, no failure-streak alert, no error.
+    """
+    job.not_before = run_at
+    transition_job_status(session, job, JobStatus.queued)
+    job_log.info(
+        "recovery deferred: no transcription provider can serve",
+        extra={
+            "stage": "deferred",
+            "not_before": run_at.isoformat(),
+            "defer_deadline": job.defer_deadline.isoformat() if job.defer_deadline else None,
+        },
+    )
+
+
 def process_job(session, job: Job) -> None:
     """Run the full pipeline for a claimed job (already status=downloading)."""
     job_id = job.id
@@ -809,6 +843,15 @@ def process_job(session, job: Job) -> None:
                     promoted=True, archive_source=upload_source, job_log=job_log,
                 )
                 job_log.info("job done (resumed)", extra={"transcript_id": partial.id, "stage": "done"})
+                return
+
+            # No partial to resume, so this run needs transcription. A
+            # recovery that would only meet skipped providers (#478: a
+            # cooldown extended after the retry was queued) waits in the
+            # queue instead of downloading and failing.
+            run_at = _recovery_defer_until(job)
+            if run_at is not None:
+                _defer_job(session, job, run_at, job_log)
                 return
 
             tmpdir = _make_job_tmpdir(settings.temp_dir, job_log)
@@ -929,15 +972,29 @@ def process_job(session, job: Job) -> None:
                             vast_session_factory, job_id
                         ),
                     )
-                    tr = transcribe_providers.transcribe_with_chain(
-                        chain,
-                        transcribe_providers.TranscribeRequest(
-                            wav=wav,
-                            title=dl.title,
-                            source_url=job.url,
-                            duration_seconds=dl.duration_seconds,
-                        ),
-                    )
+                    try:
+                        tr = transcribe_providers.transcribe_with_chain(
+                            chain,
+                            transcribe_providers.TranscribeRequest(
+                                wav=wav,
+                                title=dl.title,
+                                source_url=job.url,
+                                duration_seconds=dl.duration_seconds,
+                            ),
+                        )
+                    except transcribe_providers.TranscribeChainError as exc:
+                        # Several recoveries released at the same cooldown end
+                        # race for one half-open trial; the losers skip every
+                        # provider without calling one. Requeue them (#478).
+                        run_at = (
+                            _recovery_defer_until(job, chain_skipped=True)
+                            if transcribe_providers.chain_skipped_entirely(exc)
+                            else None
+                        )
+                        if run_at is None:
+                            raise
+                        _defer_job(session, job, run_at, job_log)
+                        return
                 # The ops rollcall reads this gauge to flag Vast.ai as `warn`
                 # after 24h with no launches — only a real Vast launch counts.
                 if tr.provider == "vast":

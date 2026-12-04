@@ -157,6 +157,15 @@ class Job(Base):
     summary_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     vast_instance_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     destroy_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Earliest time the worker may claim this queued job (#478). Set by the
+    # operator retry, and by the worker when it puts a recovery back in the
+    # queue, while no transcription provider can serve, so the recovery waits
+    # out the cooldown instead of failing at once. NULL = now.
+    not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Set on operator recoveries only (#478): until this time the worker
+    # defers the job (back to queued, new `not_before`) instead of failing it
+    # when every transcription provider would be skipped. NULL = never defer.
+    defer_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Optional webhook target — scribe POSTs the final JobView JSON to
     # this URL on terminal status (done|failed). NULL = poll-only client.
     callback_url: Mapped[str | None] = mapped_column(Text, nullable=True)
