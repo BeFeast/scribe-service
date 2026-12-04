@@ -54,3 +54,31 @@ def test_send_admin_alert_returns_true_on_success(monkeypatch):
 
     with patch("urllib.request.urlopen", return_value=FakeResp()):
         assert alerts.send_admin_alert("hello") is True
+
+
+def test_send_admin_alert_logs_each_sent_alert(monkeypatch):
+    monkeypatch.setattr(alerts.settings, "admin_telegram_bot_token", "abc")
+    monkeypatch.setattr(alerts.settings, "admin_telegram_chat_id", "123")
+    lines: list[str] = []
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def read(self):
+            return b"{}"
+
+    class Spy:
+        def info(self, msg, *args, **kwargs):
+            lines.append(msg % args)
+
+        def warning(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(alerts, "log", Spy())
+    with patch("urllib.request.urlopen", return_value=FakeResp()):
+        assert alerts.send_admin_alert("Scribe: 3 consecutive jobs failed") is True
+    assert lines == ["admin alert sent: Scribe: 3 consecutive jobs failed"]

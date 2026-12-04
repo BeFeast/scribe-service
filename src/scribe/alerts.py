@@ -82,6 +82,9 @@ def send_admin_alert(text: str) -> bool:
         )
         return False
     metrics.admin_alerts_total.labels(outcome="sent").inc()
+    # /metrics is in-process and resets on deploy; this line is the durable
+    # record of what reached the operator (acceptance counts alerts from logs).
+    log.info("admin alert sent: %s", text[:200])
     return True
 
 
