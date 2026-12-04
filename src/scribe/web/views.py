@@ -5,6 +5,10 @@ GET /queue, /history, /ops, /settings -> React SPA shell deep links
 GET /classic                -> legacy transcript list (optional ?q=, ?tag=)
 GET /feed.xml               -> RSS 2.0 of the latest transcripts
 
+Both legacy views require the same authenticated actor as the JSON API
+(verified Clerk JWT, extension token, machine bearer or trusted LAN) and only
+ever list the actor's own transcripts.
+
 Transcript detail lives in the SPA; /transcripts/{id} is handled by the API
 router as JSON for clients or a browser redirect to #/transcript/{id}.
 """
@@ -18,14 +22,14 @@ import json
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from scribe.api.auth import current_owner
-from scribe.api.routes import get_session
+from scribe.api.auth import Actor, default_owner
+from scribe.api.routes import get_session, require_actor
 from scribe.config import settings
 from scribe.db.models import Transcript
 from scribe.db.query import escape_like
@@ -50,6 +54,8 @@ _LEGAL_UPDATED = "21 August 2026"
 _LIST_LIMIT = 200
 _FEED_LIMIT = 40
 _BRAND_CACHE = "public, max-age=86400"
+# Owner-scoped listings must never be stored by a shared cache.
+_PRIVATE_HEADERS = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
 _BRAND_ASSETS: dict[str, tuple[str, str]] = {
     "/favicon.ico": ("favicon.ico", "image/x-icon"),
     "/favicon.svg": ("scribe.svg", "image/svg+xml"),
@@ -236,17 +242,41 @@ def classic_index(
     session: Session = Depends(get_session),
     q: str | None = Query(None, description="Substring against title + transcript_md"),
     tag: str | None = Query(None, description="Exact tag match"),
+    actor: Actor = Depends(require_actor),
 ) -> HTMLResponse:
     stmt = _build_filter(select(Transcript), q=q, tag=tag).order_by(Transcript.id.desc()).limit(_LIST_LIMIT)
-    owner = current_owner(request, session)
-    if owner is not None:
-        stmt = stmt.where(Transcript.owner_subject == owner.subject)
-    rows = session.scalars(stmt).all()
+    rows = session.scalars(_scope_to_actor(stmt, actor)).all()
     return _TEMPLATES.TemplateResponse(
         request,
         "list.html",
         {"transcripts": rows, "q": q or "", "tag": tag or ""},
+        headers=_PRIVATE_HEADERS,
     )
+
+
+def _scope_to_actor(stmt, actor: Actor):
+    """Restrict a Transcript query to what ``actor`` owns.
+
+    Trusted-LAN and machine-bearer callers are not a person; they keep the
+    pre-auth behaviour of seeing the configured default owner's transcripts
+    (everything when no default owner is configured). Every other actor,
+    admins included, only sees its own transcripts: these views are personal
+    listings, not an admin console.
+    """
+    if actor.is_trusted_lan or actor.kind == "machine":
+        owner = default_owner()
+        if owner is None:
+            return stmt
+        return stmt.where(Transcript.owner_subject == owner.subject)
+    if actor.owner_id is not None:
+        if actor.subject is not None:
+            return stmt.where(
+                or_(Transcript.owner_id == actor.owner_id, Transcript.owner_subject == actor.subject)
+            )
+        return stmt.where(Transcript.owner_id == actor.owner_id)
+    if actor.subject is not None:
+        return stmt.where(Transcript.owner_subject == actor.subject)
+    raise HTTPException(status_code=403, detail="owner-scoped access requires a user account")
 
 
 # ---------------------------------------------------------------- RSS feed
@@ -273,12 +303,10 @@ def feed(
     request: Request,
     session: Session = Depends(get_session),
     tag: str | None = Query(None, description="Optional tag filter"),
+    actor: Actor = Depends(require_actor),
 ) -> Response:
     stmt = _build_filter(select(Transcript), q=None, tag=tag).order_by(Transcript.id.desc()).limit(_FEED_LIMIT)
-    owner = current_owner(request, session)
-    if owner is not None:
-        stmt = stmt.where(Transcript.owner_subject == owner.subject)
-    rows = session.scalars(stmt).all()
+    rows = session.scalars(_scope_to_actor(stmt, actor)).all()
     base = html.escape(settings.public_base_url.rstrip("/"))
     title_suffix = f" — tag:{tag}" if tag else ""
     items: list[str] = []
@@ -311,4 +339,8 @@ def feed(
         + "\n".join(items)
         + "\n  </channel>\n</rss>\n"
     )
-    return Response(content=body, media_type="application/rss+xml; charset=utf-8")
+    return Response(
+        content=body,
+        media_type="application/rss+xml; charset=utf-8",
+        headers=_PRIVATE_HEADERS,
+    )

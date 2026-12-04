@@ -117,6 +117,8 @@ That is more than seven days of local journal capacity for scribe output.
 | `GET` | `/api/transcripts/{id}/share-links` | List the transcript's share links, with `access_count` and `last_accessed_at` |
 | `POST` | `/api/share-links/{id}/revoke` | Revoke a share link; its URL answers `410` from then on |
 | `GET`, `HEAD` | `/share/{token}[.md\|.txt][?part=N]` | Public, no login. Suffixes and `?part` apply to `ai_transcript` links only |
+| `GET` | `/feed.xml[?tag=]` | RSS 2.0 of the caller's latest transcripts. Requires auth like the JSON API |
+| `GET` | `/classic[?q=&tag=]` | Legacy HTML transcript list of the caller. Requires auth like the JSON API |
 | `GET` | `/healthz` | Liveness |
 
 Web UI: `GET /` lists transcripts, `GET /transcripts/{id}` renders summary +
@@ -231,6 +233,13 @@ curl -H "Authorization: Bearer <admin Clerk session token>" \
 Store the returned `stx_...` token in the extension and send it as
 `Authorization: Bearer stx_...` on `POST /jobs`. The raw public transcript and
 summary links under `/transcripts/{id}` remain public.
+
+`/feed.xml` and `/classic` accept the same credentials as the JSON API and list
+only the caller's own transcripts. Trusted LAN and machine-bearer callers see
+the default owner's transcripts. Anonymous external requests get `401`. RSS
+readers cannot send a Clerk session token, so outside the trusted LAN the feed
+works only for clients that can send `Authorization: Bearer` (machine bearer or
+extension token); there is no feed token in the URL yet.
 
 ### Trusted LAN behind a reverse proxy or tunnel
 

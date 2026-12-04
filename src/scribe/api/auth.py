@@ -88,11 +88,27 @@ def default_owner() -> OwnerIdentity | None:
 
 
 def current_owner(request: Request, session: Session | None = None) -> OwnerIdentity | None:
+    """Owner attribution for the request.
+
+    The subject is taken from a bearer JWT only after its signature is
+    verified against the Clerk JWKS. The one unverified exception mirrors
+    ``current_actor``'s legacy path: Clerk is not configured and the request
+    comes from the trusted LAN, which is already authorized for every owner's
+    data. A token that fails verification never selects an owner.
+    """
     bearer = _bearer_token(request)
     if bearer:
         if machine_bearer_matches(bearer, session):
             return default_owner()
-        clerk_owner = _owner_from_clerk_jwt(bearer, verify=False)
+        clerk_owner: OwnerIdentity | None = None
+        if _clerk_configured():
+            if not bearer.startswith(_TOKEN_PREFIX):
+                try:
+                    clerk_owner = _owner_from_clerk_jwt(bearer)
+                except HTTPException:
+                    clerk_owner = None
+        elif is_trusted_lan_request(request):
+            clerk_owner = _owner_from_clerk_jwt(bearer, verify=False)
         if clerk_owner is not None:
             return clerk_owner
 
