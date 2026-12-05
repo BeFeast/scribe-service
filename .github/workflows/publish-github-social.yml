@@ -76,8 +76,30 @@ jobs:
                 echo "Canonical tag ${tag_name} does not point to the checked-out commit" >&2
                 exit 1
               fi
-              if ! git -c push.followTags=false push "${github_url}" "${tag_oid}:${GITHUB_REF}"; then
-                echo "Could not publish ${GITHUB_REF}; existing GitHub tags will not be overwritten" >&2
+              published=false
+              for delay in 0 10 30; do
+                if [[ "${delay}" != 0 ]]; then
+                  echo "Retrying publication of ${GITHUB_REF} in ${delay}s"
+                  sleep "${delay}"
+                fi
+                if ! remote_oid="$(git ls-remote --refs "${github_url}" "${GITHUB_REF}" |
+                  awk -v ref="${GITHUB_REF}" '$2 == ref {print $1}')"; then
+                  echo "Could not check ${GITHUB_REF} on GitHub" >&2
+                  continue
+                fi
+                if [[ "${remote_oid}" == "${tag_oid}" ]]; then
+                  echo "GitHub already has ${GITHUB_REF} at ${tag_oid}; skipping push"
+                elif [[ -n "${remote_oid}" ]]; then
+                  echo "Refusing to overwrite ${GITHUB_REF} on GitHub: found ${remote_oid}, expected ${tag_oid}" >&2
+                  exit 1
+                elif ! git -c push.followTags=false push "${github_url}" "${tag_oid}:${GITHUB_REF}"; then
+                  continue
+                fi
+                published=true
+                break
+              done
+              if [[ "${published}" != true ]]; then
+                echo "Could not publish ${GITHUB_REF} after 3 attempts" >&2
                 exit 1
               fi
 
