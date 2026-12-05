@@ -35,6 +35,42 @@ def test_backfill_dry_run_apply_and_repeat(db_session, capsys):
     assert backfill(db_session, apply=True) == 0
 
 
+def test_backfill_keeps_cleaned_youtube_titles_and_strips_x_author(db_session, capsys):
+    youtube = [
+        ("The full-length interview with Elon Musk", "The Economist"),
+        ("The next 50 years: humanity, AI, power", "Yuval Noah Harari"),
+    ]
+    caption = "Andrej Karpathy just dropped…"
+    x_title = f"Lunar - {caption}"
+    rows = [
+        ("https://youtu.be/abcdefghijk", "youtube", title, f"{title} | {author}", author)
+        for title, author in youtube
+    ] + [("https://x.com/Lunar/status/123", None, x_title, None, "Lunar")]
+    transcripts = []
+    for index, (url, platform, title, original_title, author) in enumerate(rows):
+        job = Job(url=url, video_id=f"titles:no-regress-{index}", title=title,
+                  original_title=original_title, status=JobStatus.done)
+        transcript = Transcript(job=job, video_id=job.video_id, title=title, original_title=original_title,
+                                author_name=author, source_platform=platform, transcript_md="body")
+        db_session.add(transcript)
+        transcripts.append(transcript)
+    db_session.commit()
+
+    ids = [transcript.id for transcript in transcripts]
+    x_transcript = transcripts[-1]
+    assert backfill(db_session, transcript_ids=ids) == 1
+    assert capsys.readouterr().out.splitlines()[0] == f"transcript {ids[-1]} [title]: {x_title!r} -> {caption!r}"
+    assert x_transcript.title == x_transcript.job.title == x_title
+
+    assert backfill(db_session, apply=True, transcript_ids=ids) == 1
+    for transcript, (_, _, title, original_title, _) in zip(transcripts[:-1], rows[:-1], strict=True):
+        assert transcript.title == transcript.job.title == title
+        assert transcript.original_title == transcript.job.original_title == original_title
+    assert x_transcript.title == x_transcript.job.title == caption
+    assert x_transcript.original_title == x_transcript.job.original_title == x_title
+    assert backfill(db_session, apply=True, transcript_ids=ids) == 0
+
+
 def test_script_wrapper_uses_the_packaged_command():
     assert backfill is title_backfill.backfill
 
