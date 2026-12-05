@@ -5,6 +5,9 @@ a Markdown summary, browse history through an HTTP API or a server-rendered web
 UI. Designed to be **delivery-agnostic** — consumers (a Telegram bot, an Obsidian
 plugin, a CLI) handle whatever happens with the result.
 
+[Forgejo](https://git.oklabs.uk/BeFeast/scribe-service) is canonical for issues,
+PRs, CI, and releases. GitHub is a one-way publication; its issues and PRs are not monitored.
+
 ```
 ┌─────────┐  POST /jobs   ┌──────────┐
 │ client  │ ─────────────▶│  scribe  │

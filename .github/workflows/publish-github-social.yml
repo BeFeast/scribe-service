@@ -42,6 +42,14 @@ jobs:
           github_url="https://github.com/BeFeast/scribe-service.git"
           askpass_script="$(mktemp)"
           trap 'rm -f "${askpass_script}"' EXIT
+
+          github_releases_api="https://api.github.com/repos/BeFeast/scribe-service/releases"
+          release_request() {
+            curl --disable --silent --show-error --output /dev/null --write-out '%{http_code}' \
+              --header @- --header 'Accept: application/vnd.github+json' \
+              --header 'X-GitHub-Api-Version: 2022-11-28' \
+              "$@" <<< "Authorization: Bearer ${GH_SOCIAL_PUBLISH_TOKEN}"
+          }
           # The helper expands the secret only when Git invokes it.
           # shellcheck disable=SC2016
           printf '%s\n' \
@@ -57,11 +65,43 @@ jobs:
 
           case "${GITHUB_REF}" in
             refs/heads/main)
-              git push "${github_url}" HEAD:refs/heads/main
+              git -c push.followTags=false push "${github_url}" HEAD:refs/heads/main
               ;;
             refs/tags/v*)
               tag_name="${GITHUB_REF#refs/tags/}"
-              git push "${github_url}" "refs/tags/${tag_name}:refs/tags/${tag_name}"
+              git fetch --no-tags --refmap= origin "${GITHUB_REF}"
+              tag_oid="$(git rev-parse --verify FETCH_HEAD)"
+              tag_commit="$(git rev-parse --verify "${tag_oid}^{commit}")"
+              if [[ "${tag_commit}" != "$(git rev-parse HEAD)" ]]; then
+                echo "Canonical tag ${tag_name} does not point to the checked-out commit" >&2
+                exit 1
+              fi
+              if ! git -c push.followTags=false push "${github_url}" "${tag_oid}:${GITHUB_REF}"; then
+                echo "Could not publish ${GITHUB_REF}; existing GitHub tags will not be overwritten" >&2
+                exit 1
+              fi
+
+              encoded_tag="$(python3 -c 'import sys; from urllib.parse import quote; print(quote(sys.argv[1], safe=""))' "${tag_name}")"
+              status="$(release_request "${github_releases_api}/tags/${encoded_tag}")"
+              case "${status}" in
+                200)
+                  echo "GitHub Release ${tag_name} already exists"
+                  ;;
+                404)
+                  payload="$(git show "${tag_commit}:CHANGELOG.md" | python3 scripts/github_release_payload.py "${tag_name}")"
+                  status="$(release_request --header 'Content-Type: application/json' \
+                    --data-raw "${payload}" "${github_releases_api}")"
+                  if [[ "${status}" != 201 ]]; then
+                    echo "GitHub Release creation for ${tag_name} failed (HTTP ${status})" >&2
+                    exit 1
+                  fi
+                  echo "Published GitHub Release ${tag_name}"
+                  ;;
+                *)
+                  echo "GitHub Release lookup for ${tag_name} failed (HTTP ${status})" >&2
+                  exit 1
+                  ;;
+              esac
               ;;
             *)
               echo "Refusing unexpected publication ref: ${GITHUB_REF}" >&2
