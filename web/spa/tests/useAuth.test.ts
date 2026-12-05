@@ -44,6 +44,18 @@ describe("Clerk request policy", () => {
 		).resolves.toBe("clerk-jwt");
 		expect(tokenCalls).toBe(2);
 	});
+
+	test("sends no bearer when the mint request has no Clerk session", async () => {
+		for (const trustedNetwork of [true, false]) {
+			await expect(
+				clerkTokenForRequest({
+					trustedNetwork,
+					forceClerk: true,
+					session: null,
+				}),
+			).resolves.toBeNull();
+		}
+	});
 });
 
 describe("Clerk redirect auth helpers", () => {

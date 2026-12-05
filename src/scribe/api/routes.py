@@ -774,13 +774,26 @@ def auth_me(actor: Actor = Depends(require_actor)) -> CurrentUserView:
     )
 
 
+def _actor_has_clerk_user_session(actor: Actor) -> bool:
+    """Only a real Clerk user session may mint a portable, owner-scoped
+    extension token (#462): a JWKS-verified Clerk JWT, or the test-mode header
+    identity while ``auth_test_mode`` is on. Trusted-LAN, legacy
+    unverified-JWT and machine actors have no user, and an extension token
+    must not mint further tokens for itself."""
+    if actor.user_id is None:
+        return False
+    if actor.kind == "clerk":
+        return True
+    return actor.kind == "clerk-test" and settings.auth_test_mode
+
+
 @router.post("/api/auth/extension-token", response_model=ExtensionTokenView)
 def create_extension_token(
     body: ExtensionTokenCreate,
     session: Session = Depends(get_session),
     actor: Actor = Depends(require_actor),
 ) -> ExtensionTokenView:
-    if actor.user_id is None:
+    if not _actor_has_clerk_user_session(actor):
         raise HTTPException(status_code=403, detail="extension tokens require a signed-in Scribe user")
     token = new_extension_token()
     session.add(

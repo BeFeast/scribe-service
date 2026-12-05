@@ -674,7 +674,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 				token ? mergeAuthHeader(init, token) : init,
 			);
 			if (response.status === 403) {
-				const body = await response.clone().json().catch(() => null);
+				const body = await response
+					.clone()
+					.json()
+					.catch(() => null);
 				// An operator-only action can be denied to an otherwise signed-in user.
 				if (body?.detail !== "admin role required") setUnauthorized(true);
 			} else if (response.ok) {

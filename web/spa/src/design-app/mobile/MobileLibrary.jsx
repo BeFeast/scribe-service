@@ -202,7 +202,9 @@ export function Row({ transcript, onOpen }) {
 					</>
 				) : null}
 			</div>
-			<h3 className="t-title library-title" title={transcript.title}>{transcript.title}</h3>
+			<h3 className="t-title library-title" title={transcript.title}>
+				{transcript.title}
+			</h3>
 			<p className="t-ex">{excerpt}</p>
 			<div className="t-foot">
 				{tags.map((tag) => (

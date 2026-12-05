@@ -230,6 +230,12 @@ curl -H "Authorization: Bearer <admin Clerk session token>" \
   -d '{"label":"Chrome extension"}'
 ```
 
+Only a verified Clerk user session can mint a token. On the trusted LAN the UI
+works without signing in; Settings offers an optional Clerk sign-in, and only
+the token request carries the Clerk session (other LAN requests keep the
+trusted-LAN identity). Trusted-LAN, machine-bearer and extension-token callers
+get `403`.
+
 Store the returned `stx_...` token in the extension and send it as
 `Authorization: Bearer stx_...` on `POST /jobs`. The raw public transcript and
 summary links under `/transcripts/{id}` remain public.

@@ -34,8 +34,8 @@ import {
 	fmtUsd,
 } from "../data.js";
 import { IconAlert, IconExternal, IconWave } from "../icons.jsx";
-import { transcribeMeta } from "../transcribe-meta.js";
 import { summaryPresentation } from "../summaryState.js";
+import { transcribeMeta } from "../transcribe-meta.js";
 import { ShareSheet } from "./ShareSheet.jsx";
 
 /* ── Public component ────────────────────────────────────────────────── */
