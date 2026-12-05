@@ -895,7 +895,9 @@ def process_job(session, job: Job) -> None:
                         )
                 was_pending_key = job.video_id.startswith("pending:")
                 raw_title = dl.original_title or dl.title
-                dl.title, _ = normalize_title(raw_title, author=dl.author_name)
+                dl.title, _ = normalize_title(
+                    raw_title, author=dl.author_name, platform=dl.source_platform, source_url=job.url,
+                )
                 dl.original_title = raw_title if raw_title != dl.title else None
                 job.title = dl.title
                 job.original_title = dl.original_title

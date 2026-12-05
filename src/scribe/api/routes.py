@@ -2392,7 +2392,8 @@ def admin_retry_job(
     # incident response exactly when it's most needed.
     new_job = Job(
         url=job.url, video_id=job.video_id, status=JobStatus.queued,
-        source=job.source, title=job.title, callback_url=job.callback_url,
+        source=job.source, title=job.title, original_title=job.original_title,
+        callback_url=job.callback_url,
         owner_subject=job.owner_subject, owner_email=job.owner_email,
         owner_display_name=job.owner_display_name,
         owner_id=job.owner_id,

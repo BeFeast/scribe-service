@@ -227,7 +227,7 @@ export function CommandPalette({ open, onClose, navigate }) {
                    : it.type === "upload"   ? <IconPlus size={13}/>
                    : <IconArrow size={13}/>}
                 </div>
-                <div className="cmdk-title">{it.title}</div>
+                <div className="cmdk-title bounded-title" title={it.title || undefined}>{it.title}</div>
                 <div className="cmdk-hint">{it.hint}</div>
               </div>
             );

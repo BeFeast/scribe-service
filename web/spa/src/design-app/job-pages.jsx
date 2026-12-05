@@ -86,7 +86,7 @@ export function JobCard({ job, navigate }) {
         <div style={{
           fontFamily: "var(--font-display)", fontSize: 17, fontWeight: 600,
           letterSpacing: "-0.01em", marginBottom: 14,
-        }}>{job.title}</div>
+        }} className="bounded-title" title={job.title || undefined}>{job.title}</div>
         <PipelineDiagram job={job} compact/>
       </div>
     </div>

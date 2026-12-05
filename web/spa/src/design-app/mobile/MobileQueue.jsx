@@ -136,7 +136,7 @@ export function MobileQueue({
 	);
 }
 
-function MobileQueueCard({ job, navigate }) {
+export function MobileQueueCard({ job, navigate }) {
 	const idx = activeStage(job);
 	const cur = STAGE_ORDER[idx];
 	const curStage = job.stages?.[cur[0]] || {};
@@ -165,7 +165,7 @@ function MobileQueueCard({ job, navigate }) {
 				<span style={{ flex: 1 }} />
 				<span className="j-src">{fmtElapsed(job.elapsed_s)}</span>
 			</div>
-			<div className="j-title">{job.title}</div>
+			<div className="j-title bounded-title" title={job.title || undefined}>{job.title}</div>
 			<div className="j-src">{job.url}</div>
 			<div className="j-bar">
 				<div style={{ width: `${Math.round(frac * 100)}%` }} />

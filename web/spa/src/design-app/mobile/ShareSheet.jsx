@@ -267,7 +267,7 @@ export function ShareSheet({ transcript, onClose }) {
 	);
 }
 
-function SheetMeta({ transcript }) {
+export function SheetMeta({ transcript }) {
 	const id = transcript.id;
 	const dur = formatDur(transcript.duration_seconds);
 	const cost = formatUsdShort(transcript.vast_cost);
@@ -279,6 +279,8 @@ function SheetMeta({ transcript }) {
 					fontWeight: 600,
 					margin: "0 2px 4px",
 				}}
+				className="bounded-title"
+				title={transcript.title || undefined}
 			>
 				{transcript.title || `Transcript #${id}`}
 			</div>

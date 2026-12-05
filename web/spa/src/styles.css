@@ -3551,3 +3551,13 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 }
 .share-sheet .sh-ai-link .btn { padding: 3px 9px; font-size: 11.5px; flex-shrink: 0; }
 .share-sheet .sh-ai-link .btn:hover { color: var(--err); }
+
+/* Job, queue, share-sheet and palette titles: same bound as Library (#487). */
+.bounded-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}

@@ -514,6 +514,20 @@ def test_admin_retry_creates_new_job_and_links_failed(client, db_session):
     assert old_job.error.startswith(original_error)
 
 
+def test_admin_retry_keeps_the_raw_social_caption(client, db_session):
+    """#487: a retried job keeps the preserved raw caption next to the bounded title."""
+    old_job, _ = _seed_done_transcript(db_session, video_id="retrycaption1")
+    old_job.title = "Bounded title"
+    old_job.original_title = "9.9K views · 61 reactions | " + "Caption " * 200
+    db_session.commit()
+
+    resp = client.post(f"/admin/jobs/{old_job.id}/retry")
+    assert resp.status_code == 201, resp.text
+    new_job = db_session.get(Job, resp.json()["job_id"])
+    assert new_job.title == "Bounded title"
+    assert new_job.original_title == old_job.original_title
+
+
 def test_admin_retry_creates_new_job_for_done(client, db_session):
     """Done jobs are terminal too — operator can force a fresh run even though
     POST /jobs would otherwise dedup against the existing transcript. The

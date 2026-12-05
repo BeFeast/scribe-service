@@ -546,7 +546,7 @@ def download_audio(
         video_id = normalized_video_key(info.get("extractor_key"), info.get("id")) or initial_video_key(url)
         raw_title = info.get("title") or url
         author_name, author_handle, author_url, source_platform = _author_from_info(info)
-        title, _ = normalize_title(raw_title, author=author_name)
+        title, _ = normalize_title(raw_title, author=author_name, platform=source_platform, source_url=url)
         duration = info.get("duration")
         try:
             duration_seconds: int | None = int(float(duration))

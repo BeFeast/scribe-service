@@ -32,3 +32,24 @@ test("CSS bounds Library titles to three lines and lets detail titles wrap", () 
   expect(clamp).toContain("overflow: hidden");
   expect(css).toMatch(/\.detail-h1,\s*\.detail-title\s*\{\s*overflow-wrap: anywhere;/);
 });
+
+test("job, queue and share-sheet titles carry the bounded-title clamp and a full tooltip (#487)", async () => {
+  const { JobCard } = await import("../src/design-app/job-pages.jsx");
+  const { MobileQueueCard } = await import("../src/design-app/mobile/MobileQueue.jsx");
+  const { SheetMeta } = await import("../src/design-app/mobile/ShareSheet.jsx");
+  const job = { id: 860, title, status: "transcribing", source: "web", url: "https://example.test/reel/1", elapsed_s: 5, stage: "transcribing", stages: {} };
+  const rendered = [
+    renderToStaticMarkup(<JobCard job={job} navigate={() => {}} />),
+    renderToStaticMarkup(<MobileQueueCard job={job} navigate={() => {}} />),
+    renderToStaticMarkup(<SheetMeta transcript={{ ...row, vast_cost: 0 }} />),
+  ];
+  for (const html of rendered) {
+    expect(html).toContain("bounded-title");
+    expect(html).toContain(`title="${title}"`);
+  }
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const clamp = css.match(/\.bounded-title\s*\{([^}]+)\}/)?.[1] ?? "";
+  expect(clamp).toContain("-webkit-line-clamp: 3");
+  expect(clamp).toContain("overflow: hidden");
+  expect(clamp).toContain("overflow-wrap: anywhere");
+});

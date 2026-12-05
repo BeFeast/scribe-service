@@ -80,7 +80,7 @@ def test_download_audio_populates_author_fields(tmp_path, monkeypatch):
                 stdout=json.dumps({
                     "extractor_key": "Youtube",
                     "id": "abcDEF12345",
-                    "title": "Tech Review",
+                    "title": "Marques Brownlee - Tech Review | Facebook",
                     "duration": 600,
                     "uploader": "Marques Brownlee",
                     "uploader_id": "@mkbhd",
@@ -97,6 +97,8 @@ def test_download_audio_populates_author_fields(tmp_path, monkeypatch):
     assert result.author_handle == "@mkbhd"
     assert result.author_url == "https://www.youtube.com/@mkbhd"
     assert result.source_platform == "youtube"
+    assert result.title == "Marques Brownlee - Tech Review | Facebook"
+    assert result.original_title is None
 
 
 def test_download_audio_normalizes_facebook_caption(tmp_path, monkeypatch):
@@ -107,12 +109,12 @@ def test_download_audio_normalizes_facebook_caption(tmp_path, monkeypatch):
     def fake_run(args, **kwargs):
         if "--dump-single-json" in args:
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
-                "extractor_key": "Facebook", "id": "722", "title": raw, "uploader": "Sergey Pimenov",
+                "extractor_key": "FacebookReel", "id": "722", "title": raw, "uploader": "Sergey Pimenov",
             }), stderr="")
         return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
-    result = downloader.download_audio("https://facebook.com/reel/722", tmp_path)
+    result = downloader.download_audio("https://example.com/shared/722", tmp_path)
     assert result.title.startswith("Shared memory")
     assert len(result.title) <= 100
     assert result.original_title == raw

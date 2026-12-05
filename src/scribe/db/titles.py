@@ -9,7 +9,11 @@ def normalize_transcript_title(transcript: Transcript, job: Job | None = None) -
     raw = transcript.original_title or transcript.title
     # The preserved raw value makes the long-title flag reproducible on retries
     # without adding separate persisted state that could drift out of sync.
-    normalized, was_long = normalize_title(raw, author=transcript.author_name)
+    source_job = job if job is not None else transcript.job
+    normalized, was_long = normalize_title(
+        raw, author=transcript.author_name, platform=transcript.source_platform,
+        source_url=source_job.url if source_job is not None else None,
+    )
     title = (summary_heading(transcript.summary_md) if was_long else None) or normalized
     if raw != title and transcript.original_title is None:
         transcript.original_title = raw

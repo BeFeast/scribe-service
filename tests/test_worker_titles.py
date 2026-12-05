@@ -16,7 +16,7 @@ def test_download_to_persisted_title(db_session, monkeypatch, tmp_path, summariz
 
     audio = tmp_path / "audio.wav"
     audio.write_bytes(b"audio")
-    normalized, _ = normalize_title(RAW, author="Sergey Pimenov")
+    normalized, _ = normalize_title(RAW, author="Sergey Pimenov", platform="facebook")
     monkeypatch.setattr(loop.downloader, "download_audio", lambda *a, **k: DownloadResult(
         audio_path=audio, title=normalized, original_title=RAW, video_id=f"facebook:title-{summarize}",
         duration_seconds=12, author_name="Sergey Pimenov",
@@ -54,7 +54,10 @@ def test_download_to_persisted_title(db_session, monkeypatch, tmp_path, summariz
 
 @pytest.mark.parametrize("raw,heading,expected", [
     (RAW, "## Кратко\n## Память агентов", "Память агентов"),
-    (RAW, "## Summary\nNo heading", normalize_title(RAW, author="Sergey Pimenov")[0]),
+    (RAW, "## Summary\nNo heading", normalize_title(RAW, author="Sergey Pimenov", platform="facebook")[0]),
+    # Prompt section names are not a subject: keep the bounded caption (#487).
+    (RAW, "## TL;DR\n## Основная идея\n## Ключевые моменты\n## Выводы / Action Items",
+     normalize_title(RAW, author="Sergey Pimenov", platform="facebook")[0]),
     ("Short title", "## Better heading", "Short title"),
 ])
 def test_resume_legacy_partial(db_session, monkeypatch, raw, heading, expected):
