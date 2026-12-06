@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.32.4] - 2026-12-06
+
+_Bump: patch_
+
+- chore(deps): update yt-dlp to 2026.12.6
+
 ## [v0.32.3] - 2026-12-05
 
 _Bump: patch_
