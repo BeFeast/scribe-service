@@ -17,7 +17,7 @@ WARNING: [youtube] <id>: mweb client https formats require a GVS PO Token which 
 ## Topology
 
 - Service name: `scribe-pot`
-- Image: `brainicism/bgutil-ytdlp-pot-provider:1.3.1`
+- Image: `brainicism/bgutil-ytdlp-pot-provider:2.0.2`
 - Port: `4416/tcp` (in-network only — not published to the host)
 - Network: the implicit `scribe_default` project network shared with the
   `scribe` container (subnet pinned in `compose.yaml`)

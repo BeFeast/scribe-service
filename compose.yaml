@@ -145,9 +145,12 @@ services:
   # bgutil PO-token provider sidecar (#309, Layer A). HTTP server on 4416,
   # in-network only; scribe reaches it as scribe-pot:4416 on the implicit
   # default net. Reconciled via Dockhand. See docs/runbooks/bgutil-pot-provider.md.
+  # Server image and the pyproject plugin pin move together as a pair. Since
+  # v2 the server binds localhost by default; the image passes --host 0.0.0.0
+  # so in-network access keeps working. Never publish 4416 on the host.
   scribe-pot:
     container_name: scribe-pot
-    image: brainicism/bgutil-ytdlp-pot-provider:1.3.2
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
     init: true
     restart: unless-stopped
     expose:
