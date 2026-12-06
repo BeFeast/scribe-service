@@ -2071,8 +2071,8 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     padding-left: max(8px, var(--safe-left));
     padding-right: max(8px, var(--safe-right));
     background: color-mix(in srgb, var(--bg) 72%, transparent);
-    backdrop-filter: saturate(1.5) blur(18px);
     -webkit-backdrop-filter: saturate(1.5) blur(18px);
+    backdrop-filter: saturate(1.5) blur(18px);
     border-bottom: 0.5px solid transparent;
     transition: border-color 0.2s ease, background 0.2s ease;
   }
@@ -2129,8 +2129,8 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     padding: 8px max(8px, var(--safe-right)) calc(8px + var(--safe-bottom)) max(8px, var(--safe-left));
     display: grid; grid-template-columns: repeat(5, 1fr); align-items: start;
     background: color-mix(in srgb, var(--bg) 80%, transparent);
-    backdrop-filter: saturate(1.5) blur(22px);
     -webkit-backdrop-filter: saturate(1.5) blur(22px);
+    backdrop-filter: saturate(1.5) blur(22px);
     border-top: 0.5px solid var(--hairline);
   }
   .tab {
