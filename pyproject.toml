@@ -23,6 +23,10 @@ dependencies = [
     # .github/workflows/ytdlp-bump.yml opens a bump PR weekly; the
     # scribe_ytdlp_version_age_days gauge shows how stale the pin is.
     "yt-dlp[default]==2026.12.6",
+    # Impersonation backend for extractors that require it (Dailymotion and
+    # others, #525). Kept as its own line so ytdlp-bump.yml's sed on the pin
+    # above keeps working; range follows yt-dlp's `curl-cffi` extra.
+    "curl-cffi>=0.10,<0.18",
     # bgutil PO-token provider plugin (#309). yt-dlp auto-discovers any
     # installed yt-dlp plugin package; pairing this with the bgutil HTTP
     # provider sidecar (default `http://scribe-pot:4416`) lets yt-dlp

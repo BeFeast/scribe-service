@@ -848,3 +848,43 @@ def test_base_args_suppress_the_update_nag():
     from scribe.pipeline import downloader as d
 
     assert "--no-update" in d._base_args("deno")
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://vimeo.com/76979871", "https://player.vimeo.com/video/76979871"),
+        ("https://www.vimeo.com/76979871/", "https://player.vimeo.com/video/76979871"),
+        ("http://vimeo.com/76979871?share=copy", "https://player.vimeo.com/video/76979871"),
+        ("https://vimeo.com/123456/abcdef0123", "https://player.vimeo.com/video/123456?h=abcdef0123"),
+        ("https://vimeo.com/123456?h=abcdef0123", "https://player.vimeo.com/video/123456?h=abcdef0123"),
+        ("https://vimeo.com/123456?share=copy&h=abc123#t=5", "https://player.vimeo.com/video/123456?h=abc123"),
+        ("https://vimeo.com/123456?h=not-a-hash", "https://player.vimeo.com/video/123456"),
+        ("https://player.vimeo.com/video/76979871", "https://player.vimeo.com/video/76979871"),
+        ("https://vimeo.com/channels/staffpicks/76979871", "https://vimeo.com/channels/staffpicks/76979871"),
+        ("https://vimeo.com/user12345", "https://vimeo.com/user12345"),
+        ("https://www.youtube.com/watch?v=jNQXAC9IVRw", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
+    ],
+)
+def test_ytdlp_input_url_rewrites_vimeo_pages_to_player(url, expected) -> None:
+    assert downloader.ytdlp_input_url(url) == expected
+
+
+def test_download_audio_fetches_vimeo_page_through_player_url(tmp_path, monkeypatch) -> None:
+    media = tmp_path / "audio.mp4"
+    media.write_text("audio", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        seen.append(list(args))
+        if "--dump-single-json" in args:
+            info = {"extractor_key": "Vimeo", "id": "76979871", "title": "player", "duration": 62}
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(info), stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
+
+    monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
+
+    result = downloader.download_audio("https://vimeo.com/76979871", tmp_path)
+
+    assert [args[-1] for args in seen] == ["https://player.vimeo.com/video/76979871"] * 2
+    assert result.video_id == "vimeo:76979871"

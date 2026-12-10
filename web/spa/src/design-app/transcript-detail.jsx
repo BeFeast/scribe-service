@@ -1,6 +1,7 @@
 // biome-ignore-all lint: Claude Design source port; integration-only edits live in api/data/main.
 import React from "react";
 import { transcribeMeta } from "./transcribe-meta.js";
+import { sourceHref, sourceLinkText } from "./adapters.js";
 import { summaryPresentation } from "./summaryState.js";
 import { useAuth } from "../hooks/useAuth";
 import { IconAlert, IconArrow, IconCheck, IconClock, IconCopy, IconDownload, IconExternal, IconGlobe, IconLink, IconRSS, IconRefresh, IconSparkle, IconUser, IconWave, IconX } from "./icons.jsx";
@@ -153,11 +154,13 @@ export function TranscriptDetail({ id, navigate, onRefresh }) {
         <span><IconClock size={12} style={{verticalAlign: -1, marginRight: 3}}/>{fmtDuration(t.duration_seconds)}</span>
         <span className="sep">·</span>
         <span>{fmtRelative(t.created_at)}</span>
-        <span className="sep">·</span>
-        <a href={`https://youtu.be/${t.video_id}`} target="_blank" rel="noreferrer">
-          <IconExternal size={11} style={{verticalAlign: -1, marginRight: 3}}/>
-          youtu.be/{t.video_id}
-        </a>
+        {sourceHref(t.source_url) && <>
+          <span className="sep">·</span>
+          <a href={sourceHref(t.source_url)} target="_blank" rel="noreferrer">
+            <IconExternal size={11} style={{verticalAlign: -1, marginRight: 3}}/>
+            {sourceLinkText(t.source_url)}
+          </a>
+        </>}
       </div>
 
       {t.tags && (

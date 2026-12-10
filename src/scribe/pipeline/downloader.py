@@ -36,6 +36,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from scribe.config import settings
 from scribe.pipeline.non_media import non_media_reason
@@ -112,6 +113,34 @@ BACKOFF_JITTER = 0.25
 
 _VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/embed/)([0-9A-Za-z_-]{11})")
 _NON_KEY_CHARS_RE = re.compile(r"[^a-z0-9_.-]+")
+# Public Vimeo page URL: vimeo.com/<id> or, for an unlisted video,
+# vimeo.com/<id>/<hash> (#523).
+_VIMEO_PAGE_RE = re.compile(
+    r"^https?://(?:www\.)?vimeo\.com/(\d+)(?:/([0-9a-f]+))?/?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+_VIMEO_HASH_RE = re.compile(r"[0-9a-f]+", re.IGNORECASE)
+
+
+def ytdlp_input_url(url: str) -> str:
+    """Return the URL to hand to yt-dlp for a submitted `url` (#523).
+
+    yt-dlp's Vimeo extractor has no anonymous client for vimeo.com page URLs
+    (the web client requires login, the android client cannot mint a new
+    OAuth token), while the player URL of the same video extracts without
+    login. The same extractor serves both forms, so the dedup key stays
+    ``vimeo:<id>``. Every other URL passes through unchanged.
+    """
+    match = _VIMEO_PAGE_RE.match(url.strip())
+    if match is None:
+        return url
+    video_id, unlisted_hash = match.groups()
+    if unlisted_hash is None:
+        # Unlisted share links also come as vimeo.com/<id>?h=<hash>.
+        hashes = parse_qs(urlsplit(url.strip()).query).get("h") or [""]
+        unlisted_hash = hashes[0] if _VIMEO_HASH_RE.fullmatch(hashes[0]) else None
+    player = f"https://player.vimeo.com/video/{video_id}"
+    return f"{player}?h={unlisted_hash}" if unlisted_hash else player
 
 
 # Public reason taxonomy. Stable strings — the mobile UI (#306) branches on these.
@@ -534,11 +563,14 @@ def download_audio(
         time.monotonic() + timeout_seconds if timeout_seconds and timeout_seconds > 0 else None
     )
     base = _base_args(deno_path, pot_base_url=pot_base_url)
+    fetch_url = ytdlp_input_url(url)
 
     with _cookies_tempfile(cookies) as cookies_path:
         cookie_args = ["--cookies", cookies_path] if cookies_path is not None else []
 
-        meta = _run_ytdlp([*base, *cookie_args, "--skip-download", "--dump-single-json", url], deadline=deadline)
+        meta = _run_ytdlp(
+            [*base, *cookie_args, "--skip-download", "--dump-single-json", fetch_url], deadline=deadline,
+        )
         try:
             info = json.loads(meta.stdout.strip().splitlines()[-1])
         except (IndexError, json.JSONDecodeError) as exc:
@@ -572,7 +604,7 @@ def download_audio(
             dl = _run_ytdlp([
                 *base, *cookie_args, *size_args, "--concurrent-fragments", "4",
                 "-f", "ba/best[height<=360]/18",
-                "-o", out_tmpl, "--print", "after_move:filepath", url,
+                "-o", out_tmpl, "--print", "after_move:filepath", fetch_url,
             ], deadline=deadline, transient_retries=live_status != "post_live")
         except DownloadError as exc:
             if live_status == "post_live" and exc.reason in _TRANSIENT_RETRY_REASONS:

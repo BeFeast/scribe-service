@@ -207,3 +207,21 @@ function stripFrontmatter(text) {
 	if (end === -1) return text;
 	return text.slice(end + 4).replace(/^\n+/, "");
 }
+
+// Link target for a transcript's source (#526): only http(s) URLs become a
+// link, so a stored value with another scheme can never render as href.
+export function sourceHref(sourceUrl) {
+	return typeof sourceUrl === "string" && /^https?:\/\//i.test(sourceUrl.trim())
+		? sourceUrl.trim()
+		: null;
+}
+
+// Visible text for a transcript's source link (#526): the URL without its
+// scheme and a leading "www.", e.g. "vimeo.com/76979871".
+export function sourceLinkText(sourceUrl) {
+	if (!sourceUrl) return "";
+	return String(sourceUrl)
+		.replace(/^https?:\/\//i, "")
+		.replace(/^www\./i, "")
+		.replace(/\/$/, "");
+}
