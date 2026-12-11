@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -797,6 +798,58 @@ def test_download_audio_was_live_keeps_transient_retries(tmp_path, monkeypatch) 
 
     assert result.audio_path == media
     assert dl_kwargs and dl_kwargs[0].get("transient_retries") is True
+
+
+@pytest.mark.parametrize(
+    ("replay_status", "cookies", "live_status", "expect_replay", "expect_fetch"),
+    [
+        (0, None, "not_live", True, False),
+        (1, None, "not_live", True, True),
+        (0, VALID_COOKIES, "not_live", False, True),
+        (0, None, "post_live", False, True),
+    ],
+)
+def test_download_audio_reuses_public_vod_info_and_falls_back(
+    tmp_path, monkeypatch, replay_status, cookies, live_status, expect_replay, expect_fetch,
+):
+    url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    info = {
+        "_type": "video", "extractor_key": "Youtube", "id": "jNQXAC9IVRw",
+        "title": "Example", "duration": 1062, "live_status": live_status,
+    }
+    media = tmp_path / "audio.m4a"
+    media.write_bytes(b"audio")
+    info_paths = []
+    fresh_fetches = []
+    deadlines = []
+
+    def invoke(args, deadline):
+        deadlines.append(deadline)
+        if "--dump-single-json" in args:
+            return subprocess.CompletedProcess(args, 0, json.dumps(info), "")
+        assert args[args.index("-f") + 1] == "ba/best[height<=360]/18"
+        assert args[args.index("--max-filesize") + 1] == "1234"
+        if "--load-info-json" in args:
+            path = Path(args[-1])
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            assert json.loads(path.read_text(encoding="utf-8")) == info
+            info_paths.append(path)
+            if replay_status:
+                return subprocess.CompletedProcess(args, replay_status, "", "ERROR: expired format URL")
+        else:
+            fresh_fetches.append(args[-1])
+        return subprocess.CompletedProcess(args, 0, f"{media}\n", "")
+
+    monkeypatch.setattr(downloader, "_invoke_ytdlp", invoke)
+    result = downloader.download_audio(url, tmp_path, max_bytes=1234, cookies=cookies)
+
+    assert result.audio_path == media
+    assert result.title == "Example"
+    assert result.duration_seconds == 1062
+    assert len(info_paths) == int(expect_replay)
+    assert all(not path.exists() for path in info_paths)
+    assert fresh_fetches == ([url] if expect_fetch else [])
+    assert len(set(deadlines)) == 1
 
 
 # --- 2026-12-02 failure-list fixes -----------------------------------------

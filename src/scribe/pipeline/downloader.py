@@ -513,6 +513,27 @@ def _cookies_tempfile(blob: str | None):
             pass
 
 
+def _download_from_info(
+    args: list[str], info_json: str, dest_dir: Path, deadline: float | None,
+) -> subprocess.CompletedProcess | None:
+    """Try the fresh formats once. The caller can re-extract if they fail."""
+    try:
+        # The metadata contains signed media URLs. Keep it private and local
+        # to this attempt, and remove it even if yt-dlp fails.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=dest_dir, suffix=".info.json",
+        ) as info_file:
+            info_file.write(info_json)
+            info_file.flush()
+            result = _invoke_ytdlp([*args, "--load-info-json", info_file.name], deadline)
+    except OSError:
+        return None
+
+    if result.returncode == 0 and (result.stdout.strip() or TOO_LARGE_RE.search(result.stderr or "")):
+        return result
+    return None
+
+
 def download_audio(
     url: str,
     dest_dir: Path,
@@ -572,7 +593,8 @@ def download_audio(
             [*base, *cookie_args, "--skip-download", "--dump-single-json", fetch_url], deadline=deadline,
         )
         try:
-            info = json.loads(meta.stdout.strip().splitlines()[-1])
+            info_json = meta.stdout.strip().splitlines()[-1]
+            info = json.loads(info_json)
         except (IndexError, json.JSONDecodeError) as exc:
             raise DownloadError("video extraction failed: yt-dlp returned invalid metadata") from exc
         video_id = normalized_video_key(info.get("extractor_key"), info.get("id")) or initial_video_key(url)
@@ -600,18 +622,31 @@ def download_audio(
         # A `post_live` VOD gets one attempt without the transient-retry loop:
         # if YouTube still 403s it, the wait is minutes long and the user
         # should be told to resubmit rather than watch backoff burn.
-        try:
-            dl = _run_ytdlp([
-                *base, *cookie_args, *size_args, "--concurrent-fragments", "4",
-                "-f", "ba/best[height<=360]/18",
-                "-o", out_tmpl, "--print", "after_move:filepath", fetch_url,
-            ], deadline=deadline, transient_retries=live_status != "post_live")
-        except DownloadError as exc:
-            if live_status == "post_live" and exc.reason in _TRANSIENT_RETRY_REASONS:
-                raise DownloadError(
-                    _POST_LIVE_MESSAGE, reason=REASON_POST_LIVE_PROCESSING
-                ) from exc
-            raise
+        download_args = [
+            *base, *cookie_args, *size_args, "--concurrent-fragments", "4",
+            "-f", "ba/best[height<=360]/18", "-o", out_tmpl, "--print", "after_move:filepath",
+        ]
+        dl = None
+        if (
+            cookies_path is None
+            and info.get("extractor_key") == "Youtube"
+            and info.get("_type") == "video"
+            and live_status == "not_live"
+        ):
+            # Reuse the formats from the existing probe for a public VOD.
+            # If they no longer work, extract a fresh set via the usual path.
+            dl = _download_from_info(download_args, info_json, dest_dir, deadline)
+        if dl is None:
+            try:
+                dl = _run_ytdlp(
+                    [*download_args, fetch_url], deadline=deadline, transient_retries=live_status != "post_live",
+                )
+            except DownloadError as exc:
+                if live_status == "post_live" and exc.reason in _TRANSIENT_RETRY_REASONS:
+                    raise DownloadError(
+                        _POST_LIVE_MESSAGE, reason=REASON_POST_LIVE_PROCESSING
+                    ) from exc
+                raise
         # yt-dlp may abort an oversize download with rc=0, emitting the
         # max-filesize notice to stderr and printing no filepath (#416). Guard
         # the empty-output case and surface a typed too_large error instead of
