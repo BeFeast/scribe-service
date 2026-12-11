@@ -1,7 +1,7 @@
 """Postgres-backed ElevenLabs credit ledger (`ElevenLabsBudget`).
 
 `reserve` and `settle` run under one transaction-scoped advisory lock, and
-the account reading (`available`) is taken inside that lock, so two workers
+the account reading (`read_limits`) is taken inside that lock, so two workers
 can never both see the same headroom. Against the account headroom count the
 in-flight reservations of every worker and charges settled in the last
 `COUNTER_LAG` (the ElevenLabs counter may not reflect them yet); reserved plus
@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select, text, update
 
 from scribe.db.models import ElevenLabsCreditEntry
-from scribe.pipeline.transcribe_providers import TranscribeProviderSkippedError
+from scribe.pipeline.transcribe_providers import ElevenLabsCreditLimits, TranscribeProviderSkippedError
 
 # Arbitrary constant key for pg_advisory_xact_lock ("EL" credit ledger).
 _LOCK_KEY = 0x454C_4352
@@ -34,9 +34,7 @@ class DbElevenLabsBudget:
         self,
         *,
         estimate: int,
-        period_start: datetime,
-        monthly_cap: int,
-        available: Callable[[], int],
+        read_limits: Callable[[], ElevenLabsCreditLimits],
     ) -> int:
         now = datetime.now(UTC)
         with self._session_factory() as session, session.begin():
@@ -49,7 +47,8 @@ class DbElevenLabsBudget:
                        & (ElevenLabsCreditEntry.settled_at >= now - COUNTER_LAG))
                 )
             ) or 0)
-            spare = int(available())
+            limits = read_limits()
+            spare = limits.available
             if estimate + in_flight > spare:
                 raise TranscribeProviderSkippedError(
                     reason="elevenlabs_account_reserve",
@@ -58,17 +57,20 @@ class DbElevenLabsBudget:
                         f"dictation reserve, {in_flight} reserved or just charged by other jobs"
                     ),
                 )
-            if monthly_cap > 0:
+            if limits.monthly_cap > 0:
                 used = int(session.scalar(
                     select(func.coalesce(func.sum(ElevenLabsCreditEntry.credits), 0)).where(
                         ElevenLabsCreditEntry.status.in_(("reserved", "charged")),
-                        ElevenLabsCreditEntry.created_at >= period_start,
+                        ElevenLabsCreditEntry.created_at >= limits.period_start,
                     )
                 ) or 0)
-                if used + estimate > monthly_cap:
+                if used + estimate > limits.monthly_cap:
                     raise TranscribeProviderSkippedError(
                         reason="elevenlabs_monthly_cap",
-                        details=f"Scribe used {used} credits this period; +{estimate} exceeds cap {monthly_cap}",
+                        details=(
+                            f"Scribe used {used} credits this period; "
+                            f"+{estimate} exceeds cap {limits.monthly_cap}"
+                        ),
                     )
             entry = ElevenLabsCreditEntry(
                 job_id=self._job_id, status="reserved", estimate=estimate, credits=estimate,

@@ -130,16 +130,15 @@ class _Budget:
         self.settled: dict[int, int] = {}
         self.calls: list[dict] = []
 
-    def reserve(self, *, estimate, period_start, monthly_cap, available):
-        self.calls.append(dict(estimate=estimate, period_start=period_start,
-                               monthly_cap=monthly_cap, available=available))
+    def reserve(self, *, estimate, read_limits):
         if self.fail:
             raise self.fail
-        available = available()
-        self.calls[-1]["available"] = available
-        if estimate + sum(self.reserved.values()) > available:
+        limits = read_limits()
+        self.calls.append(dict(estimate=estimate, period_start=limits.period_start,
+                               monthly_cap=limits.monthly_cap, available=limits.available))
+        if estimate + sum(self.reserved.values()) > limits.available:
             raise TranscribeProviderSkippedError(reason="elevenlabs_account_reserve")
-        if monthly_cap and self.used + estimate > monthly_cap:
+        if limits.monthly_cap and self.used + estimate > limits.monthly_cap:
             raise TranscribeProviderSkippedError(reason="elevenlabs_monthly_cap")
         rid = len(self.calls)
         self.reserved[rid] = estimate
@@ -247,9 +246,12 @@ def test_monthly_cap_refusal_skips_without_upload(monkeypatch, tmp_path) -> None
 
 
 def test_reservation_settled_with_billed_credits(monkeypatch, tmp_path) -> None:
-    _install(monkeypatch)
+    calls = _install(monkeypatch, sub=[_Resp(200, _sub()), _Resp(200, _sub(used=15_037))])
     budget = _Budget(used=1_000)
     result = ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
+    assert [method for method, _, _ in calls] == ["GET", "POST", "GET"]
+    assert budget.calls[0]["available"] == 106_000 - 12_100
+    assert metrics.elevenlabs_credits_remaining._value.get() == 105_963
     assert result.credits == 37
     assert budget.settled == {1: 37}
     assert budget.reserved == {}
@@ -278,10 +280,9 @@ def test_concurrent_reservations_share_headroom(monkeypatch, tmp_path) -> None:
     _install(monkeypatch, sub=_Resp(200, _sub(used=121_000 - 12_150)))
     budget = _Budget()
     provider = ElevenLabsTranscribeProvider(_settings(), budget=budget)
-    sub = provider.fetch_subscription()
-    first = provider._reserve(sub, 37)
+    first = provider._reserve(37)
     with pytest.raises(TranscribeProviderSkippedError):
-        provider._reserve(sub, 37)
+        provider._reserve(37)
     provider._settle(first, 37)
 
 
@@ -310,11 +311,14 @@ def test_http_errors_are_classified_for_the_chain(monkeypatch, tmp_path, status,
     assert exc.value.reason == reason
 
 
-def test_subscription_401_is_unavailable(monkeypatch, tmp_path) -> None:
-    _install(monkeypatch, sub=_Resp(401, text="unauthorized"))
+@pytest.mark.parametrize("with_ledger", [False, True], ids=["no-ledger", "ledger"])
+def test_subscription_401_is_unavailable(monkeypatch, tmp_path, with_ledger) -> None:
+    calls = _install(monkeypatch, sub=_Resp(401, text="unauthorized"))
+    budget = _Budget() if with_ledger else None
     with pytest.raises(TranscribeProviderUnavailableError) as exc:
-        ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+        ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
     assert exc.value.reason == "elevenlabs_unauthorized"
+    assert [method for method, _, _ in calls] == ["GET"]
 
 
 def test_timeout_is_provider_timeout(monkeypatch, tmp_path) -> None:

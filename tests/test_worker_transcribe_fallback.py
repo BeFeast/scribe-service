@@ -195,8 +195,10 @@ def test_elevenlabs_ledger_serialises_concurrent_reservations(db_session):
     import threading
     from datetime import UTC, datetime, timedelta
 
+    from sqlalchemy import text
+
     from scribe.db.models import ElevenLabsCreditEntry
-    from scribe.pipeline.transcribe_providers import TranscribeProviderSkippedError
+    from scribe.pipeline.transcribe_providers import ElevenLabsCreditLimits, TranscribeProviderSkippedError
     from scribe.worker import elevenlabs_budget
     from scribe.worker import loop as worker_loop
 
@@ -208,10 +210,21 @@ def test_elevenlabs_ledger_serialises_concurrent_reservations(db_session):
     results: list[object] = []
     barrier = threading.Barrier(2)
 
+    def tight_headroom():
+        return ElevenLabsCreditLimits(period_start=period, monthly_cap=1000, available=20)
+
+    def tight_monthly_cap():
+        # A separate connection cannot acquire the lock during the subscription read.
+        with factory() as observer:
+            assert observer.scalar(
+                text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": elevenlabs_budget._LOCK_KEY}
+            ) is False
+        return ElevenLabsCreditLimits(period_start=period, monthly_cap=30, available=1000)
+
     def worker():
         barrier.wait()
         try:
-            results.append(budget.reserve(estimate=19, period_start=period, monthly_cap=1000, available=lambda: 20))
+            results.append(budget.reserve(estimate=19, read_limits=tight_headroom))
         except TranscribeProviderSkippedError as exc:
             results.append(exc.reason)
 
@@ -224,13 +237,13 @@ def test_elevenlabs_ledger_serialises_concurrent_reservations(db_session):
     reservation = next(r for r in results if isinstance(r, int))
     budget.settle(reservation, 19)
     with pytest.raises(TranscribeProviderSkippedError) as exc:
-        budget.reserve(estimate=19, period_start=period, monthly_cap=30, available=lambda: 1000)
+        budget.reserve(estimate=19, read_limits=tight_monthly_cap)
     assert exc.value.reason == "elevenlabs_monthly_cap"
     # The account counter has not caught up with the charge yet: a stale
     # reading of 20 spare must not let a second 19-credit job through.
     with pytest.raises(TranscribeProviderSkippedError) as exc:
-        budget.reserve(estimate=19, period_start=period, monthly_cap=1000, available=lambda: 20)
+        budget.reserve(estimate=19, read_limits=tight_headroom)
     assert exc.value.reason == "elevenlabs_account_reserve"
-    released = budget.reserve(estimate=5, period_start=period, monthly_cap=30, available=lambda: 1000)
+    released = budget.reserve(estimate=5, read_limits=tight_monthly_cap)
     budget.settle(released, 0)
     assert elevenlabs_budget.credits_used_since(factory, period) == 19

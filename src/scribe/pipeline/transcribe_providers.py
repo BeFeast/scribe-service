@@ -875,11 +875,18 @@ def _reset_elevenlabs_state_for_test() -> None:
     _alerted_periods.clear()
 
 
+@dataclass(frozen=True)
+class ElevenLabsCreditLimits:
+    period_start: datetime
+    monthly_cap: int
+    available: int
+
+
 class ElevenLabsBudget(Protocol):
     """Durable credit ledger shared by every worker (see
     `scribe.worker.elevenlabs_budget`). `reserve` atomically checks the
     monthly Scribe cap and the account headroom and records a reservation,
-    or raises `TranscribeProviderSkippedError`. `available` is called while
+    or raises `TranscribeProviderSkippedError`. `read_limits` is called while
     the ledger lock is held, so the account reading is fresh relative to
     every other worker's reservations and settlements. `settle` records what
     was billed (0 releases the reservation)."""
@@ -888,9 +895,7 @@ class ElevenLabsBudget(Protocol):
         self,
         *,
         estimate: int,
-        period_start: datetime,
-        monthly_cap: int,
-        available: Callable[[], int],
+        read_limits: Callable[[], ElevenLabsCreditLimits],
     ) -> int: ...
 
     def settle(self, reservation_id: int, credits: int) -> None: ...
@@ -933,6 +938,11 @@ class ElevenLabsTranscribeProvider:
         return f"{self._settings.elevenlabs_base_url.rstrip('/')}{path}"
 
     def fetch_subscription(self) -> ElevenLabsSubscription:
+        sub = self._read_subscription()
+        self._observe(sub)
+        return sub
+
+    def _read_subscription(self) -> ElevenLabsSubscription:
         try:
             resp = httpx.get(self._url("/v1/user/subscription"), headers=self._headers(), timeout=30)
         except httpx.HTTPError as exc:
@@ -954,9 +964,7 @@ class ElevenLabsTranscribeProvider:
             datetime.fromtimestamp(int(reset_raw), UTC)
             if isinstance(reset_raw, (int, float)) and reset_raw > 0 else None
         )
-        sub = ElevenLabsSubscription(used=used, limit=limit, resets_at=resets_at)
-        self._observe(sub)
-        return sub
+        return ElevenLabsSubscription(used=used, limit=limit, resets_at=resets_at)
 
     def _observe(self, sub: ElevenLabsSubscription) -> None:
         global _last_subscription
@@ -986,19 +994,18 @@ class ElevenLabsTranscribeProvider:
         per_minute = float(self._settings.elevenlabs_credits_per_minute)
         return max(1, math.ceil(duration_seconds / 60.0 * per_minute))
 
-    def _reserve(self, sub: ElevenLabsSubscription, estimate: int) -> int | None:
+    def _reserve(self, estimate: int) -> int | None:
         """Check both credit guards and reserve `estimate` credits.
 
         Without a ledger (tests, ad-hoc runs) only the account headroom from
-        the subscription is checked. Any refusal or ledger failure is a
-        `TranscribeProviderSkippedError`: the job moves on to the next
-        provider and the breaker is left alone.
+        the subscription is checked. Budget refusals and ledger failures skip
+        the provider without affecting its breaker.
         """
         s = self._settings
-        reserve = sub.account_reserve(s)
-        available = sub.remaining - reserve
         if self._budget is None:
-            if estimate > available:
+            sub = self.fetch_subscription()
+            reserve = sub.account_reserve(s)
+            if estimate > sub.remaining - reserve:
                 metrics.elevenlabs_budget_rejections_total.labels(reason="account_reserve").inc()
                 raise TranscribeProviderSkippedError(
                     reason="elevenlabs_account_reserve",
@@ -1008,23 +1015,42 @@ class ElevenLabsTranscribeProvider:
                     ),
                 )
             return None
-        try:
-            return self._budget.reserve(
-                estimate=estimate,
-                period_start=sub.period_start,
-                monthly_cap=sub.monthly_cap(s),
-                available=lambda: self.fetch_subscription().remaining - reserve,
+
+        subscription: ElevenLabsSubscription | None = None
+
+        def read_limits() -> ElevenLabsCreditLimits:
+            nonlocal subscription
+            subscription = self._read_subscription()
+            return ElevenLabsCreditLimits(
+                period_start=subscription.period_start,
+                monthly_cap=subscription.monthly_cap(s),
+                available=subscription.remaining - subscription.account_reserve(s),
             )
+
+        try:
+            return self._budget.reserve(estimate=estimate, read_limits=read_limits)
         except TranscribeProviderSkippedError as exc:
             label = "monthly_cap" if exc.reason == "elevenlabs_monthly_cap" else "account_reserve"
             if exc.reason in ("elevenlabs_monthly_cap", "elevenlabs_account_reserve"):
                 metrics.elevenlabs_budget_rejections_total.labels(reason=label).inc()
             raise
+        except TranscribeProviderError:
+            raise  # Keep the subscription lookup's provider failure classification.
         except Exception as exc:  # noqa: BLE001 — never pay without a working ledger
             raise TranscribeProviderSkippedError(
                 reason="elevenlabs_budget_unavailable",
                 details=f"credit ledger failed: {type(exc).__name__}: {exc}",
             ) from exc
+        finally:
+            # Observing low credits can send a Telegram alert. Release the ledger lock first.
+            if subscription is not None:
+                try:
+                    self._observe(subscription)
+                except Exception as exc:  # noqa: BLE001 — don't let alert I/O mask reserve result
+                    log.warning(
+                        "scribe.transcribe.elevenlabs_observe_failed",
+                        extra={"error": str(exc)},
+                    )
 
     def _settle(self, reservation_id: int | None, credits: int) -> None:
         if reservation_id is None or self._budget is None:
@@ -1122,7 +1148,7 @@ class ElevenLabsTranscribeProvider:
         # Each request is rounded up on its own; one spare credit per request
         # absorbs a billed length slightly over the slice length.
         estimate = sum(self.estimate_credits(secs) + 1 for secs in chunk_seconds)
-        reservation = self._reserve(self.fetch_subscription(), estimate)
+        reservation = self._reserve(estimate)
 
         texts: list[str] = []
         segments: list[dict] = []
