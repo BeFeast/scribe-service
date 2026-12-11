@@ -54,7 +54,7 @@ from scribe.pipeline import (
 )
 from scribe.pipeline.frontmatter_inject import inject_author_frontmatter
 from scribe.pipeline.titles import normalize_title
-from scribe.worker import elevenlabs_budget, vast_attempts, vast_budget
+from scribe.worker import elevenlabs_budget, vast_attempts, vast_budget, wakeup
 
 log = logging.getLogger("scribe.worker")
 
@@ -1100,9 +1100,13 @@ def run_worker(stop: threading.Event) -> None:
         try:
             retry_failed_vast_destroys(session)
             retry_pending_archives(session)
+            # Clear before the claim: a job committed after this point either
+            # is seen by the claim or re-sets the flag for the wait below.
+            wakeup.work_ready.clear()
             job = _claim_next_job(session)
             if job is None:
-                stop.wait(_POLL_INTERVAL)
+                if not stop.is_set():
+                    wakeup.work_ready.wait(_POLL_INTERVAL)
                 continue
             log.info("claimed job", extra={"job_id": job.id, "url": job.url, "stage": "claim", "correlation_id": job.correlation_id})
             process_job(session, job)
@@ -1127,7 +1131,7 @@ def start_workers(n: int | None = None) -> tuple[list[threading.Thread], threadi
     finally:
         session.close()
 
-    stop = threading.Event()
+    stop = wakeup.StopEvent()
     threads: list[threading.Thread] = []
     for i in range(n):
         thread = threading.Thread(

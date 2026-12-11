@@ -119,6 +119,7 @@ from scribe.pipeline.downloader import initial_video_key, parse_youtube_video_id
 from scribe.pipeline.frontmatter_inject import inject_author_frontmatter
 from scribe.pipeline.segments import speaker_count
 from scribe.source_links import source_link_for_url
+from scribe.worker import wakeup
 
 _SHARE_HTML_TAGS = {
     "a",
@@ -1105,6 +1106,7 @@ def _create_url_job(
                 cookie_jar.discard(retry.id)
             raise
         metrics.job_status_transitions.labels(status=JobStatus.queued.value).inc()
+        wakeup.notify_job_queued()
         return JobView(
             job_id=retry.id, url=body.url, video_id=video_id,
             **_source_fields(body.url),
@@ -1156,6 +1158,7 @@ def _create_url_job(
             cookie_jar.discard(job.id)
         raise
     metrics.job_status_transitions.labels(status=JobStatus.queued.value).inc()
+    wakeup.notify_job_queued()
     return JobView(
         job_id=job.id, url=job.url, video_id=video_id, status=job.status.value,
         **_source_fields(job.url),
@@ -1320,6 +1323,7 @@ async def create_upload_job(
         uploads.cleanup(job.id)
         raise
     metrics.job_status_transitions.labels(status=JobStatus.queued.value).inc()
+    wakeup.notify_job_queued()
     return JobView(
         job_id=job.id, url=job.url, video_id=video_id, status=job.status.value,
         **_source_fields(job.url), title=filename, correlation_id=correlation_id,
@@ -2426,6 +2430,7 @@ def admin_retry_job(
 
     session.commit()
     metrics.job_status_transitions.labels(status=JobStatus.queued.value).inc()
+    wakeup.notify_job_queued()
     if not_before is not None:
         log.info(
             "admin retry delayed: no transcription provider can serve",

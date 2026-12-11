@@ -878,3 +878,15 @@ def test_failed_summary_body_is_safe_in_job_api_and_webhook(client, db_session, 
     assert credential not in client.get(f"/jobs/{job.id}").text
     db_session.refresh(transcript)
     assert transcript.summary_md is None
+
+
+def test_post_jobs_wakes_idle_workers(client, db_session):
+    """#527: a newly queued job wakes the in-process workers instead of waiting out a poll."""
+    from scribe.worker import wakeup
+
+    wakeup.work_ready.clear()
+    resp = client.post("/jobs", json={"url": "https://youtu.be/wakeworker1"})
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["status"] == "queued"
+    assert wakeup.work_ready.is_set()
+    wakeup.work_ready.clear()
