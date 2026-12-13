@@ -1,0 +1,11 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "packageRules": [
+    {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["postgres"],
+      "allowedVersions": "<19",
+      "description": "Pin postgres major version to 18 to match production db-dev-postgres (18.1)"
+    }
+  ]
+}
