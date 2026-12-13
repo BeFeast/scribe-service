@@ -582,6 +582,105 @@ def test_guards_scale_with_plan_limit(limit, overrides, cap, reserve) -> None:
     assert sub.account_reserve(s) == reserve
 
 
+def test_elevenlabs_uses_source_audio_without_materializing_wav(monkeypatch, tmp_path) -> None:
+    calls = _install(monkeypatch)
+    src = tmp_path / "source.webm"
+    src.write_bytes(b"webm-audio-bytes")
+    workdir = tmp_path / "work"
+
+    def fail_wav() -> Path:
+        raise AssertionError("WAV should not be materialized when ElevenLabs succeeds")
+
+    req = TranscribeRequest(
+        wav=None,
+        title="Meeting",
+        source_url="https://youtu.be/abc",
+        duration_seconds=120,
+        source_audio=src,
+        source_has_video=False,
+        workdir=workdir,
+        prepare_wav=fail_wav,
+    )
+    result = ElevenLabsTranscribeProvider(_settings()).transcribe(req)
+    post = next(c for c in calls if c[0] == "POST")
+    filename, payload_bytes, content_type = post[2]["files"]["file"]
+    assert filename == "source.webm"
+    assert payload_bytes == b"webm-audio-bytes"
+    assert content_type == "audio/webm"
+    assert req.wav is None
+    assert result.credits == 37
+
+
+def test_elevenlabs_forwards_has_video_and_uses_workdir(monkeypatch, tmp_path) -> None:
+    from scribe.pipeline import ffmpeg as ff
+
+    src = tmp_path / "uploads" / "clip.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"mp4-bytes")
+    workdir = tmp_path / "job-tmp"
+    ogg = workdir / "elevenlabs-upload" / "upload.ogg"
+    ogg.parent.mkdir(parents=True)
+    ogg.write_bytes(b"ogg-bytes")
+    seen: dict = {}
+
+    def fake_prepare(audio_src, out_dir, **kwargs):
+        seen.update(src=audio_src, out_dir=out_dir, kwargs=kwargs)
+        return [ff.UploadChunk(path=ogg, content_type="audio/ogg", offset_seconds=0.0)]
+
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", fake_prepare)
+    _install(monkeypatch)
+    req = TranscribeRequest(
+        wav=None,
+        title="Clip",
+        source_url="upload://clip",
+        duration_seconds=120,
+        source_audio=src,
+        source_has_video=True,
+        workdir=workdir,
+    )
+    ElevenLabsTranscribeProvider(_settings()).transcribe(req)
+    assert seen["src"] == src
+    assert seen["out_dir"] == workdir / "elevenlabs-upload"
+    assert seen["kwargs"]["has_video"] is True
+
+
+def test_chain_materializes_wav_lazily_on_fallback_to_wav_provider(tmp_path) -> None:
+    src = tmp_path / "source.webm"
+    src.write_bytes(b"webm")
+    wav = _wav(tmp_path)
+    wav_calls = 0
+
+    def prepare_wav() -> Path:
+        nonlocal wav_calls
+        wav_calls += 1
+        return wav
+
+    class _HostedFail(_Fake):
+        accepts_source_audio = True
+
+    class _WavOk(_Fake):
+        accepts_source_audio = False
+
+        def transcribe(self, request):
+            assert request.wav == wav
+            return super().transcribe(request)
+
+    eleven = _HostedFail("elevenlabs", TranscribeProviderUsageLimitError(reason="elevenlabs_usage_limit"), True)
+    vast = _WavOk("vast", _ok("vast"))
+    req = TranscribeRequest(
+        wav=None,
+        title="t",
+        source_url="https://youtu.be/x",
+        duration_seconds=120,
+        source_audio=src,
+        prepare_wav=prepare_wav,
+    )
+    result = transcribe_with_chain([eleven, vast], req)
+    assert result.provider == "vast"
+    assert wav_calls == 1
+    assert req.wav == wav
+
+
 def test_pro_plan_limit_flows_into_reservation(monkeypatch, tmp_path) -> None:
     _install(monkeypatch, sub=_Resp(200, _sub(used=100_000, limit=600_000)))
     budget = _Budget()

@@ -122,8 +122,6 @@ def test_elevenlabs_job_persists_segments_credits_and_counts_toward_cap(db_sessi
 
     audio = tmp_path / "audio.m4a"
     audio.write_text("audio", encoding="utf-8")
-    wav = tmp_path / "input-16k.wav"
-    wav.write_bytes(b"\0" * (44 + 32_000 * 60))
 
     monkeypatch.setattr(settings, "transcribe_providers", ["elevenlabs", "groq", "vast"])
     monkeypatch.setattr(settings, "elevenlabs_api_key", "xi-test")
@@ -134,7 +132,18 @@ def test_elevenlabs_job_persists_segments_credits_and_counts_toward_cap(db_sessi
             audio_path=audio, title="meeting", video_id="upload:meeting", duration_seconds=60,
         ),
     )
-    monkeypatch.setattr(worker_loop.ffmpeg, "to_wav_16k_mono", lambda *_a, **_k: wav)
+    monkeypatch.setattr(
+        worker_loop.ffmpeg,
+        "probe_media",
+        lambda *_a, **_k: worker_loop.ffmpeg.MediaProbe(
+            has_video=False, has_audio=True, duration_seconds=60,
+        ),
+    )
+
+    def fail_to_wav(*_a, **_k):
+        raise AssertionError("to_wav_16k_mono should not run for ElevenLabs-first jobs")
+
+    monkeypatch.setattr(worker_loop.ffmpeg, "to_wav_16k_mono", fail_to_wav)
     reset = int((datetime.now(UTC) + timedelta(days=10)).timestamp())
     monkeypatch.setattr(
         transcribe_providers.httpx, "get",
@@ -247,3 +256,47 @@ def test_elevenlabs_ledger_serialises_concurrent_reservations(db_session):
     released = budget.reserve(estimate=5, read_limits=tight_monthly_cap)
     budget.settle(released, 0)
     assert elevenlabs_budget.credits_used_since(factory, period) == 19
+
+
+def test_elevenlabs_job_rejects_video_only_before_transcribing(db_session, monkeypatch, tmp_path):
+    from scribe.config import settings
+    from scribe.pipeline import transcribe_providers
+    from scribe.worker import loop as worker_loop
+
+    transcribe_providers._reset_breakers_for_test()
+    transcribe_providers._reset_elevenlabs_state_for_test()
+
+    silent = tmp_path / "silent.mp4"
+    silent.write_bytes(b"mp4")
+    monkeypatch.setattr(settings, "transcribe_providers", ["elevenlabs", "vast"])
+    monkeypatch.setattr(settings, "elevenlabs_api_key", "xi-test")
+    monkeypatch.setattr(
+        worker_loop.downloader,
+        "download_audio",
+        lambda *_a, **_k: DownloadResult(
+            audio_path=silent, title="silent", video_id="youtube:silent", duration_seconds=10,
+        ),
+    )
+    monkeypatch.setattr(
+        worker_loop.ffmpeg,
+        "probe_media",
+        lambda *_a, **_k: worker_loop.ffmpeg.MediaProbe(
+            has_video=True, has_audio=False, duration_seconds=10,
+        ),
+    )
+
+    def fail_chain(*_a, **_k):
+        raise AssertionError("transcription chain must not run for video-only media")
+
+    monkeypatch.setattr(worker_loop.transcribe_providers, "transcribe_with_chain", fail_chain)
+    monkeypatch.setattr(worker_loop.shutil, "rmtree", lambda *_a, **_k: None)
+
+    job = Job(url="https://youtu.be/silent", video_id="pending:silent", status=JobStatus.downloading)
+    db_session.add(job)
+    db_session.commit()
+
+    worker_loop.process_job(db_session, job)
+    db_session.refresh(job)
+    assert job.status == JobStatus.failed
+    assert job.error is not None
+    assert worker_loop.ffmpeg.NO_AUDIO_STREAM_MESSAGE in job.error

@@ -153,11 +153,13 @@ class TranscribeChainError(RuntimeError):
 class TranscribeRequest:
     """Everything a provider needs to transcribe one job's audio.
 
-    `duration_seconds` is the yt-dlp duration hint (may be None) used by the
-    hosted provider to estimate cost before uploading.
+    `duration_seconds` is the yt-dlp / ffprobe duration hint (may be None) used
+    by hosted providers to estimate cost before uploading. Hosted providers can
+    consume `source_audio` directly (single-pass or passthrough) while WAV-only
+    providers (Vast, local-whisper) materialize `wav` lazily via `ensure_wav()`.
     """
 
-    wav: Path
+    wav: Path | None
     title: str
     source_url: str
     model_size: str = "large-v3-turbo"
@@ -165,6 +167,26 @@ class TranscribeRequest:
     language: str = "auto"
     beam_size: int = 5
     duration_seconds: int | None = None
+    source_audio: Path | None = None
+    source_has_video: bool = False
+    workdir: Path | None = None
+    prepare_wav: Callable[[], Path] | None = None
+
+    def ensure_wav(self) -> Path:
+        if self.wav is None:
+            if self.prepare_wav is None:
+                raise ValueError("TranscribeRequest has neither wav nor prepare_wav")
+            self.wav = self.prepare_wav()
+        return self.wav
+
+    def hosted_audio_path(self) -> Path:
+        if self.source_audio is not None:
+            return self.source_audio
+        return self.ensure_wav()
+
+    def upload_workdir(self, provider_name: str) -> Path:
+        base = self.workdir if self.workdir is not None else self.hosted_audio_path().parent
+        return base / f"{provider_name}-upload"
 
 
 @runtime_checkable
@@ -325,6 +347,13 @@ def transcribe_with_chain(
             had_fallback = True
             continue
 
+        if request.wav is None and not getattr(provider, "accepts_source_audio", False):
+            try:
+                request.ensure_wav()
+            except BaseException:
+                breaker.release(mode=mode)
+                raise
+
         try:
             result = provider.transcribe(request)
         except TranscribeProviderSkippedError as exc:
@@ -482,9 +511,10 @@ class VastProvider:
         self._attempt_store = attempt_store
 
     def transcribe(self, request: TranscribeRequest) -> TranscribeResult:
+        wav = request.ensure_wav()
         try:
             return whisper_client.transcribe(
-                request.wav,
+                wav,
                 title=request.title,
                 source_url=request.source_url,
                 model_size=request.model_size,
@@ -598,6 +628,7 @@ class _HostedWhisperProvider:
 
     name = "hosted"
     fallback_after_timeout = True
+    accepts_source_audio = True
 
     def __init__(self, settings_obj: Settings | None = None) -> None:
         self._settings = settings_obj or default_settings
@@ -672,12 +703,18 @@ class _HostedWhisperProvider:
                 ),
             )
 
+        audio_src = request.hosted_audio_path()
+        prepare_kwargs: dict[str, Any] = {
+            "max_bytes": cfg.max_upload_bytes,
+            "bitrate_kbps": cfg.bitrate_kbps,
+        }
+        if request.source_audio is not None and request.source_has_video:
+            prepare_kwargs["has_video"] = True
         try:
             chunks = ffmpeg.prepare_upload_chunks(
-                request.wav,
-                request.wav.parent / f"{self.name}-upload",
-                max_bytes=cfg.max_upload_bytes,
-                bitrate_kbps=cfg.bitrate_kbps,
+                audio_src,
+                request.upload_workdir(self.name),
+                **prepare_kwargs,
             )
         except ffmpeg.FfmpegError as exc:
             raise TranscribeProviderError(
@@ -920,6 +957,7 @@ class ElevenLabsTranscribeProvider:
 
     name = "elevenlabs"
     fallback_after_timeout = True
+    accepts_source_audio = True
 
     def __init__(
         self,
@@ -1127,16 +1165,23 @@ class ElevenLabsTranscribeProvider:
             raise TranscribeProviderUnavailableError(
                 reason="elevenlabs_no_api_key", details="SCRIBE_ELEVENLABS_API_KEY not configured"
             )
-        # The wav length is exact; the metadata hint is only a fallback.
-        wav_seconds = _wav_duration_seconds(request.wav)
+        # The wav length is exact when already materialized; otherwise use the
+        # probed/metadata duration hint.
+        wav_seconds = _wav_duration_seconds(request.wav) if request.wav is not None else 0.0
         duration_hint = wav_seconds or float(request.duration_seconds or 0) or 60.0
+        audio_src = request.hosted_audio_path()
+        prepare_kwargs: dict[str, Any] = {
+            "max_bytes": int(s.elevenlabs_max_upload_mb * 1024 * 1024),
+            "bitrate_kbps": s.hosted_transcribe_bitrate_kbps,
+            "compress_over_bytes": int(s.elevenlabs_compress_over_mb * 1024 * 1024),
+        }
+        if request.source_audio is not None and request.source_has_video:
+            prepare_kwargs["has_video"] = True
         try:
             chunks = ffmpeg.prepare_upload_chunks(
-                request.wav,
-                request.wav.parent / f"{self.name}-upload",
-                max_bytes=int(s.elevenlabs_max_upload_mb * 1024 * 1024),
-                bitrate_kbps=s.hosted_transcribe_bitrate_kbps,
-                compress_over_bytes=int(s.elevenlabs_compress_over_mb * 1024 * 1024),
+                audio_src,
+                request.upload_workdir(self.name),
+                **prepare_kwargs,
             )
         except ffmpeg.FfmpegError as exc:
             raise TranscribeProviderError(reason="elevenlabs_audio_prep", details=str(exc)) from exc
@@ -1283,6 +1328,7 @@ class LocalWhisperProvider:
                 details="faster-whisper is not installed in this image",
             ) from exc
 
+        wav = request.ensure_wav()
         language = None if request.language == "auto" else request.language
         try:
             model = WhisperModel(
@@ -1291,7 +1337,7 @@ class LocalWhisperProvider:
                 compute_type=s.local_whisper_compute_type,
             )
             segments, info = model.transcribe(
-                str(request.wav),
+                str(wav),
                 language=language,
                 beam_size=request.beam_size,
                 vad_filter=True,

@@ -195,37 +195,53 @@ def _encode_opus(src: Path, dest: Path, *, bitrate_kbps: int,
     return dest
 
 
+_DIRECT_UPLOAD_CONTENT_TYPES: dict[str, str] = {
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".webm": "audio/webm",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".flac": "audio/flac",
+}
+
+
 def prepare_upload_chunks(
-    wav: Path,
+    src: Path,
     workdir: Path,
     *,
     max_bytes: int,
     bitrate_kbps: int = 32,
     compress_over_bytes: int | None = None,
+    has_video: bool = False,
+    duration_seconds: int | float | None = None,
 ) -> list[UploadChunk]:
-    """Fit `wav` under a hosted API's per-request upload limit.
+    """Fit `src` under a hosted API's per-request upload limit.
 
-    * A wav already within `max_bytes` is sent as-is (lossless, no ffmpeg).
-    * Otherwise it is re-encoded to mono Opus (~0.24 MB/min at 32 kbps, so a
-      25 MB limit holds ~1.7 h of audio in one request).
+    * Audio-only inputs in a container accepted directly by hosted APIs
+      (`.wav`, `.ogg`, `.webm`, `.m4a`, `.mp3`, `.flac`) that are already
+      within `compress_over_bytes` / `max_bytes` are sent as-is (no ffmpeg).
+    * Otherwise `src` is encoded in a single pass to mono 16 kHz Opus
+      (~0.24 MB/min at 32 kbps, so a 25 MB limit holds ~1.7 h of audio in
+      one request), stripping any video stream with `-vn`.
     * If even the Opus file is too large, the audio is cut into equal
-      contiguous time slices, each re-encoded from the wav, sized so every
-      slice lands under ~90% of the limit.
+      contiguous time slices, each encoded directly from `src`, sized so
+      every slice lands under ~90% of the limit.
 
     `compress_over_bytes` (default: `max_bytes`) lowers the size above which
-    the wav is re-encoded even though it would fit, to keep uploads small.
+    the input is re-encoded even though it would fit, to keep uploads small.
     """
     threshold = max_bytes if compress_over_bytes is None else min(compress_over_bytes, max_bytes)
-    if max_bytes <= 0 or wav.stat().st_size <= threshold:
-        return [UploadChunk(path=wav, content_type="audio/wav", offset_seconds=0.0)]
+    direct_content_type = None if has_video else _DIRECT_UPLOAD_CONTENT_TYPES.get(src.suffix.lower())
+    if direct_content_type is not None and (max_bytes <= 0 or src.stat().st_size <= threshold):
+        return [UploadChunk(path=src, content_type=direct_content_type, offset_seconds=0.0)]
 
     workdir.mkdir(parents=True, exist_ok=True)
-    whole = _encode_opus(wav, workdir / "upload.ogg", bitrate_kbps=bitrate_kbps)
+    whole = _encode_opus(src, workdir / "upload.ogg", bitrate_kbps=bitrate_kbps)
     size = whole.stat().st_size
-    if size <= max_bytes:
+    if max_bytes <= 0 or size <= max_bytes:
         return [UploadChunk(path=whole, content_type="audio/ogg", offset_seconds=0.0)]
 
-    duration = probe_media(wav).duration_seconds
+    duration = float(duration_seconds) if duration_seconds and duration_seconds > 0 else probe_media(src).duration_seconds
     if not duration:
         raise FfmpegError("cannot split audio for upload: unknown duration")
     target = max_bytes * 0.9
@@ -236,7 +252,7 @@ def prepare_upload_chunks(
     index = 0
     while start < duration:
         dest = workdir / f"upload-{index:03d}.ogg"
-        _encode_opus(wav, dest, bitrate_kbps=bitrate_kbps, start=start, length=slice_secs)
+        _encode_opus(src, dest, bitrate_kbps=bitrate_kbps, start=start, length=slice_secs)
         if dest.stat().st_size > max_bytes:
             raise FfmpegError(
                 f"audio slice {index} is {dest.stat().st_size} bytes, over the {max_bytes} upload limit"

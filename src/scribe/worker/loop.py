@@ -856,6 +856,7 @@ def process_job(session, job: Job) -> None:
 
             tmpdir = _make_job_tmpdir(settings.temp_dir, job_log)
             try:
+                source_probe: ffmpeg.MediaProbe | None = None
                 if is_upload:
                     # Upload jobs feed the user's file straight into the pipeline
                     # (no yt-dlp). Re-validate with ffprobe so a corrupt/missing
@@ -864,12 +865,12 @@ def process_job(session, job: Job) -> None:
                     if upload_source is None or not upload_source.exists():
                         raise RuntimeError("uploaded source file is missing")
                     with _time_stage("download"):
-                        probe = ffmpeg.probe_media(upload_source)
+                        source_probe = ffmpeg.probe_media(upload_source)
                     dl = downloader.DownloadResult(
                         audio_path=upload_source,
                         title=job.title or upload_source.stem,
                         video_id=job.video_id,
-                        duration_seconds=probe.duration_seconds,
+                        duration_seconds=source_probe.duration_seconds,
                         source_platform="upload",
                     )
                 elif is_telegram:
@@ -948,41 +949,64 @@ def process_job(session, job: Job) -> None:
                     job_log.info("job done (resumed)", extra={"transcript_id": partial.id, "stage": "done"})
                     return
 
-                with _time_stage("ffmpeg"):
-                    wav = ffmpeg.to_wav_16k_mono(dl.audio_path, tmpdir / "input-16k.wav")
-
-                _set_job_status(session, job, JobStatus.transcribing)
                 vast_session_factory = sessionmaker(
                     bind=session.get_bind(),
                     autoflush=False,
                     expire_on_commit=False,
                 )
-                with _time_stage("whisper"):
-                    chain = transcribe_providers.build_provider_chain(
-                        on_instance_created=lambda instance_id: _record_vast_instance_created(
-                            job_id, instance_id, vast_session_factory
-                        ),
-                        on_destroy_failed=lambda instance_id: _record_vast_destroy_failed(
-                            job_id, instance_id, vast_session_factory
-                        ),
-                        on_destroy_succeeded=lambda instance_id: _record_vast_destroy_succeeded(
-                            job_id, instance_id, vast_session_factory
-                        ),
-                        check_monthly_cap=lambda: _enforce_monthly_cap(vast_session_factory),
-                        attempt_store=vast_attempts.JobVastAttempts(job_id, vast_session_factory),
-                        elevenlabs_budget=elevenlabs_budget.DbElevenLabsBudget(
-                            vast_session_factory, job_id
-                        ),
+                chain = transcribe_providers.build_provider_chain(
+                    on_instance_created=lambda instance_id: _record_vast_instance_created(
+                        job_id, instance_id, vast_session_factory
+                    ),
+                    on_destroy_failed=lambda instance_id: _record_vast_destroy_failed(
+                        job_id, instance_id, vast_session_factory
+                    ),
+                    on_destroy_succeeded=lambda instance_id: _record_vast_destroy_succeeded(
+                        job_id, instance_id, vast_session_factory
+                    ),
+                    check_monthly_cap=lambda: _enforce_monthly_cap(vast_session_factory),
+                    attempt_store=vast_attempts.JobVastAttempts(job_id, vast_session_factory),
+                    elevenlabs_budget=elevenlabs_budget.DbElevenLabsBudget(
+                        vast_session_factory, job_id
+                    ),
+                )
+                if chain and getattr(chain[0], "accepts_source_audio", False):
+                    if source_probe is None:
+                        source_probe = ffmpeg.probe_media(dl.audio_path)
+                    if not source_probe.has_audio:
+                        raise ffmpeg.FfmpegError(ffmpeg.NO_AUDIO_STREAM_MESSAGE)
+
+                    def _prepare_wav() -> Path:
+                        with _time_stage("ffmpeg"):
+                            return ffmpeg.to_wav_16k_mono(dl.audio_path, tmpdir / "input-16k.wav")
+
+                    transcribe_request = transcribe_providers.TranscribeRequest(
+                        wav=None,
+                        title=dl.title,
+                        source_url=job.url,
+                        duration_seconds=source_probe.duration_seconds or dl.duration_seconds,
+                        source_audio=dl.audio_path,
+                        source_has_video=source_probe.has_video,
+                        workdir=tmpdir,
+                        prepare_wav=_prepare_wav,
                     )
+                else:
+                    with _time_stage("ffmpeg"):
+                        wav = ffmpeg.to_wav_16k_mono(dl.audio_path, tmpdir / "input-16k.wav")
+                    transcribe_request = transcribe_providers.TranscribeRequest(
+                        wav=wav,
+                        title=dl.title,
+                        source_url=job.url,
+                        duration_seconds=dl.duration_seconds,
+                        workdir=tmpdir,
+                    )
+
+                _set_job_status(session, job, JobStatus.transcribing)
+                with _time_stage("whisper"):
                     try:
                         tr = transcribe_providers.transcribe_with_chain(
                             chain,
-                            transcribe_providers.TranscribeRequest(
-                                wav=wav,
-                                title=dl.title,
-                                source_url=job.url,
-                                duration_seconds=dl.duration_seconds,
-                            ),
+                            transcribe_request,
                         )
                     except transcribe_providers.TranscribeChainError as exc:
                         # Several recoveries released at the same cooldown end

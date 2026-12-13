@@ -130,3 +130,62 @@ def test_transcode_archival_audio(tmp_path):
     probe = ffmpeg.probe_media(out)
     assert probe.has_audio is True
     assert probe.has_video is False
+
+
+@pytest.mark.parametrize(("filename", "expected_ct"), [
+    ("clip.mp3", "audio/mpeg"),
+    ("clip.webm", "audio/webm"),
+    ("clip.m4a", "audio/mp4"),
+])
+def test_prepare_upload_chunks_passes_through_small_audio_without_ffmpeg(
+    tmp_path, monkeypatch, filename, expected_ct
+):
+    src = tmp_path / filename
+    src.write_bytes(b"small-audio-payload")
+
+    def fail_encode(*_a, **_k):
+        raise AssertionError("ffmpeg should not run for small audio-only direct upload")
+
+    monkeypatch.setattr(ffmpeg, "_encode_opus", fail_encode)
+    chunks = ffmpeg.prepare_upload_chunks(
+        src, tmp_path / "out", max_bytes=10 * 1024 * 1024, compress_over_bytes=1024 * 1024,
+    )
+    assert len(chunks) == 1
+    assert chunks[0].path == src
+    assert chunks[0].content_type == expected_ct
+    assert chunks[0].offset_seconds == 0.0
+
+
+def test_prepare_upload_chunks_encodes_video_container_even_under_threshold(tmp_path):
+    src = tmp_path / "clip.mp4"
+    _make_video(src)
+    chunks = ffmpeg.prepare_upload_chunks(
+        src,
+        tmp_path / "out",
+        max_bytes=50 * 1024 * 1024,
+        compress_over_bytes=50 * 1024 * 1024,
+        has_video=True,
+    )
+    assert len(chunks) == 1
+    assert chunks[0].path.suffix == ".ogg"
+    assert chunks[0].content_type == "audio/ogg"
+    probe = ffmpeg.probe_media(chunks[0].path)
+    assert probe.has_audio is True
+    assert probe.has_video is False
+
+
+def test_prepare_upload_chunks_encodes_oversize_audio_directly_to_opus(tmp_path):
+    src = tmp_path / "clip.mp3"
+    _make_audio(src)
+    chunks = ffmpeg.prepare_upload_chunks(
+        src,
+        tmp_path / "out",
+        max_bytes=50 * 1024 * 1024,
+        compress_over_bytes=1,
+    )
+    assert len(chunks) == 1
+    assert chunks[0].path.suffix == ".ogg"
+    assert chunks[0].content_type == "audio/ogg"
+    probe = ffmpeg.probe_media(chunks[0].path)
+    assert probe.has_audio is True
+    assert probe.has_video is False
