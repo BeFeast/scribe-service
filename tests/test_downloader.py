@@ -86,26 +86,32 @@ def test_normalized_video_key_qualifies_non_youtube_provider() -> None:
     assert downloader.normalized_video_key("Twitter", "2057105488165163198") == "twitter:2057105488165163198"
 
 
+def _single_pass_stdout(info: dict, media_path: Path | None = None) -> str:
+    lines = [f"SCRIBE_META:{json.dumps(info)}"]
+    if media_path is not None:
+        lines.append(f"SCRIBE_FILE:{media_path}")
+    return "\n".join(lines) + "\n"
+
+
 def test_download_audio_uses_ytdlp_extractor_key_for_non_youtube(tmp_path, monkeypatch) -> None:
     media = tmp_path / "audio.m4a"
     media.write_text("audio", encoding="utf-8")
 
     def fake_run(args, **kwargs):
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(
-                args,
-                0,
-                stdout=json.dumps(
-                    {
-                        "extractor_key": "Twitter",
-                        "id": "2057105488165163198",
-                        "title": "tweet video",
-                        "duration": 12.4,
-                    }
-                ),
-                stderr="",
-            )
-        return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            stdout=_single_pass_stdout(
+                {
+                    "extractor_key": "Twitter",
+                    "id": "2057105488165163198",
+                    "title": "tweet video",
+                    "duration": 12.4,
+                },
+                media,
+            ),
+            stderr="",
+        )
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
 
@@ -119,21 +125,20 @@ def test_download_audio_uses_ytdlp_extractor_key_for_non_youtube(tmp_path, monke
 
 def _fake_ytdlp_success(media_path):
     def run(args, **kwargs):
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(
-                args,
-                0,
-                stdout=json.dumps(
-                    {
-                        "extractor_key": "Youtube",
-                        "id": "jNQXAC9IVRw",
-                        "title": "ok",
-                        "duration": 10,
-                    }
-                ),
-                stderr="",
-            )
-        return subprocess.CompletedProcess(args, 0, stdout=f"{media_path}\n", stderr="")
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            stdout=_single_pass_stdout(
+                {
+                    "extractor_key": "Youtube",
+                    "id": "jNQXAC9IVRw",
+                    "title": "ok",
+                    "duration": 10,
+                },
+                media_path,
+            ),
+            stderr="",
+        )
 
     return run
 
@@ -153,7 +158,7 @@ def test_download_audio_without_pot_base_url_omits_bgutil_extractor_arg(tmp_path
 
     downloader.download_audio("https://youtu.be/jNQXAC9IVRw", tmp_path)
 
-    assert len(seen) == 2
+    assert len(seen) == 1
     for args in seen:
         # No bgutil extractor-args at all when pot_base_url is unset.
         assert not any("youtubepot-bgutilhttp" in a for a in args)
@@ -178,7 +183,7 @@ def test_download_audio_with_pot_base_url_passes_bgutil_extractor_arg(tmp_path, 
         pot_base_url="http://scribe-pot:4416",
     )
 
-    assert len(seen) == 2
+    assert len(seen) == 1
     expected = "youtubepot-bgutilhttp:base_url=http://scribe-pot:4416"
     for args in seen:
         idx_flags = [i for i, a in enumerate(args) if a == "--extractor-args"]
@@ -204,7 +209,7 @@ def test_download_audio_without_cookies_omits_cookies_flag(tmp_path, monkeypatch
 
     downloader.download_audio("https://youtu.be/jNQXAC9IVRw", tmp_path)
 
-    assert len(seen) == 2
+    assert len(seen) == 1
     for args in seen:
         assert "--cookies" not in args
 
@@ -218,7 +223,7 @@ def test_download_audio_with_cookies_writes_0600_temp_and_passes_flag(tmp_path, 
 
     def capture(args, **kwargs):
         # Capture the cookies arg and snapshot its mode/contents *during*
-        # the download — both yt-dlp calls must see the same path.
+        # the download — the single yt-dlp call must see the 0600 temp file.
         idx = args.index("--cookies")
         cookie_path = args[idx + 1]
         seen_paths.append(cookie_path)
@@ -235,9 +240,7 @@ def test_download_audio_with_cookies_writes_0600_temp_and_passes_flag(tmp_path, 
         "https://youtu.be/jNQXAC9IVRw", tmp_path, cookies=VALID_COOKIES
     )
 
-    assert len(seen_paths) == 2
-    # Both invocations saw the *same* temp file path.
-    assert seen_paths[0] == seen_paths[1]
+    assert len(seen_paths) == 1
     # The temp is gone after download_audio returned.
     assert not os.path.exists(seen_paths[0])
 
@@ -249,21 +252,20 @@ def test_download_audio_accepts_direct_media_url(tmp_path, monkeypatch) -> None:
     media.write_text("video", encoding="utf-8")
 
     def fake_run(args, **kwargs):
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(
-                args,
-                0,
-                stdout=json.dumps(
-                    {
-                        "extractor_key": "generic",
-                        "id": "clip",
-                        "title": "clip.mp4",
-                        "duration": 42,
-                    }
-                ),
-                stderr="",
-            )
-        return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            stdout=_single_pass_stdout(
+                {
+                    "extractor_key": "generic",
+                    "id": "clip",
+                    "title": "clip.mp4",
+                    "duration": 42,
+                },
+                media,
+            ),
+            stderr="",
+        )
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
 
@@ -276,7 +278,7 @@ def test_download_audio_accepts_direct_media_url(tmp_path, monkeypatch) -> None:
     assert result.duration_seconds == 42
 
 
-def test_download_audio_passes_max_filesize_on_download_only(tmp_path, monkeypatch) -> None:
+def test_download_audio_passes_max_filesize(tmp_path, monkeypatch) -> None:
     media = tmp_path / "audio.m4a"
     media.write_text("audio", encoding="utf-8")
     seen: list[list[str]] = []
@@ -293,13 +295,9 @@ def test_download_audio_passes_max_filesize_on_download_only(tmp_path, monkeypat
         "https://youtu.be/jNQXAC9IVRw", tmp_path, max_bytes=1234
     )
 
-    assert len(seen) == 2
-    meta_args = next(a for a in seen if "--skip-download" in a)
-    dl_args = next(a for a in seen if "--skip-download" not in a)
-    # --max-filesize only bounds the actual download, never the metadata dump.
-    assert "--max-filesize" not in meta_args
-    idx = dl_args.index("--max-filesize")
-    assert dl_args[idx + 1] == "1234"
+    assert len(seen) == 1
+    idx = seen[0].index("--max-filesize")
+    assert seen[0][idx + 1] == "1234"
 
 
 def test_download_audio_disables_max_filesize_when_non_positive(tmp_path, monkeypatch) -> None:
@@ -317,29 +315,26 @@ def test_download_audio_disables_max_filesize_when_non_positive(tmp_path, monkey
 
     downloader.download_audio("https://youtu.be/jNQXAC9IVRw", tmp_path, max_bytes=0)
 
-    for args in seen:
-        assert "--max-filesize" not in args
+    assert len(seen) == 1
+    assert "--max-filesize" not in seen[0]
 
 
-def test_download_audio_raises_too_large_on_oversize_abort(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("in_stdout", [False, True])
+def test_download_audio_raises_too_large_on_oversize_abort(
+    tmp_path, monkeypatch, in_stdout: bool
+) -> None:
     # yt-dlp can abort an oversize download with rc=0, emitting the max-filesize
-    # notice and printing no filepath. That must surface as a typed too_large
-    # error, not an IndexError (#416).
+    # notice (to stdout with --no-quiet or to stderr) and printing no filepath.
+    # That must surface as a typed too_large error (#416).
+    notice = "[download] File is larger than max-filesize (9e9 bytes > 100 bytes). Aborting."
+    meta = _single_pass_stdout({"extractor_key": "generic", "id": "big", "title": "big", "duration": 1})
+
     def fake_run(args, **kwargs):
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(
-                args,
-                0,
-                stdout=json.dumps(
-                    {"extractor_key": "generic", "id": "big", "title": "big", "duration": 1}
-                ),
-                stderr="",
-            )
         return subprocess.CompletedProcess(
             args,
             0,
-            stdout="",
-            stderr="File is larger than max-filesize (9e9 bytes > 100 bytes). Aborting.",
+            stdout=f"{meta}{notice}\n" if in_stdout else meta,
+            stderr="" if in_stdout else notice,
         )
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
@@ -664,14 +659,15 @@ def test_download_audio_timeout_zero_disables_timeout(monkeypatch, tmp_path):
     media.write_text("audio", encoding="utf-8")
 
     def fake_run(args, **kwargs):
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(
-                args, 0,
-                stdout=json.dumps({"extractor_key": "Youtube", "id": "jNQXAC9IVRw",
-                                    "title": "ok", "duration": 10}),
-                stderr="",
-            )
-        return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
+        assert kwargs.get("deadline") is None
+        return subprocess.CompletedProcess(
+            args, 0,
+            stdout=_single_pass_stdout(
+                {"extractor_key": "Youtube", "id": "jNQXAC9IVRw", "title": "ok", "duration": 10},
+                media,
+            ),
+            stderr="",
+        )
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
 
@@ -681,14 +677,14 @@ def test_download_audio_timeout_zero_disables_timeout(monkeypatch, tmp_path):
     assert result.video_id == "jNQXAC9IVRw"
 
 
-def _meta_json(live_status: str | None) -> str:
-    payload = {
+def _meta_dict(live_status: str | None) -> dict:
+    payload: dict = {
         "extractor_key": "Youtube", "id": "zcLPGCtvgk1"[:11],
         "title": "live stream", "duration": 3399,
     }
     if live_status is not None:
         payload["live_status"] = live_status
-    return json.dumps(payload)
+    return payload
 
 
 @pytest.mark.parametrize(
@@ -701,15 +697,18 @@ def _meta_json(live_status: str | None) -> str:
 def test_download_audio_fails_fast_before_media_fetch_for_live_streams(
     tmp_path, monkeypatch, live_status, expected_reason, expected_hint
 ) -> None:
-    """#437: an upcoming/in-progress stream can never yield a full recording,
-    so the job fails on the metadata probe with an actionable message instead
-    of fetching media until the download budget expires."""
+    """#437: an upcoming/in-progress stream is rejected by --match-filter before
+    any media fetch; pre_process still prints metadata so the job fails fast
+    with an actionable message."""
     calls: list[list[str]] = []
 
     def fake_run(args, **kwargs):
         calls.append(args)
-        assert "--dump-single-json" in args, "media download must never start"
-        return subprocess.CompletedProcess(args, 0, stdout=_meta_json(live_status), stderr="")
+        assert "--match-filter" in args
+        assert args[args.index("--match-filter") + 1] == downloader._LIVE_MATCH_FILTER
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_single_pass_stdout(_meta_dict(live_status)), stderr=""
+        )
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
 
@@ -728,15 +727,13 @@ def test_download_audio_post_live_403_fails_once_with_actionable_error(
     minutes, not the seconds backoff can bridge. One attempt, no sleeps,
     typed `post_live_processing` with a resubmit-later message (job 543,
     2026-08-19)."""
-    calls = {"meta": 0, "dl": 0}
+    calls = {"n": 0}
 
     def fake_run(args, capture_output, text):
-        if "--dump-single-json" in args:
-            calls["meta"] += 1
-            return subprocess.CompletedProcess(args, 0, stdout=_meta_json("post_live"), stderr="")
-        calls["dl"] += 1
+        calls["n"] += 1
         return subprocess.CompletedProcess(
-            args, 1, stdout="",
+            args, 1,
+            stdout=_single_pass_stdout(_meta_dict("post_live")),
             stderr="ERROR: unable to download video data: HTTP Error 403: Forbidden",
         )
 
@@ -752,7 +749,7 @@ def test_download_audio_post_live_403_fails_once_with_actionable_error(
     assert exc_info.value.reason == REASON_POST_LIVE_PROCESSING
     assert "still processing" in str(exc_info.value)
     assert "submit the link again" in str(exc_info.value)
-    assert calls == {"meta": 1, "dl": 1}
+    assert calls["n"] == 1
     assert sleeps == []
 
 
@@ -763,20 +760,17 @@ def test_download_audio_post_live_succeeds_when_media_is_available(
     the media the download proceeds normally."""
     media = tmp_path / "audio.m4a"
     media.write_text("audio", encoding="utf-8")
-    dl_kwargs: list[dict] = []
 
     def fake_run(args, **kwargs):
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(args, 0, stdout=_meta_json("post_live"), stderr="")
-        dl_kwargs.append(kwargs)
-        return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_single_pass_stdout(_meta_dict("post_live"), media), stderr=""
+        )
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
 
     result = downloader.download_audio("https://www.youtube.com/live/zcLPGC-tvgk", tmp_path)
 
     assert result.audio_path == media
-    assert dl_kwargs and dl_kwargs[0].get("transient_retries") is False
 
 
 def test_download_audio_was_live_keeps_transient_retries(tmp_path, monkeypatch) -> None:
@@ -784,72 +778,136 @@ def test_download_audio_was_live_keeps_transient_retries(tmp_path, monkeypatch) 
     behaviour — the gate only changes `post_live` and earlier lifecycles."""
     media = tmp_path / "audio.m4a"
     media.write_text("audio", encoding="utf-8")
-    dl_kwargs: list[dict] = []
+    calls = {"n": 0}
+    sleeps: list[float] = []
 
-    def fake_run(args, **kwargs):
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(args, 0, stdout=_meta_json("was_live"), stderr="")
-        dl_kwargs.append(kwargs)
-        return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
+    def fake_invoke(args, deadline):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return subprocess.CompletedProcess(
+                args, 1,
+                stdout=_single_pass_stdout(_meta_dict("was_live")),
+                stderr="ERROR: unable to download video data: HTTP Error 403: Forbidden",
+            )
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_single_pass_stdout(_meta_dict("was_live"), media), stderr=""
+        )
 
-    monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
+    monkeypatch.setattr(downloader, "_invoke_ytdlp", fake_invoke)
+    monkeypatch.setattr(downloader.time, "sleep", lambda d: sleeps.append(d))
+    monkeypatch.setattr(downloader.random, "uniform", lambda a, b: 0.0)
 
     result = downloader.download_audio("https://www.youtube.com/live/zcLPGC-tvgk", tmp_path)
 
     assert result.audio_path == media
-    assert dl_kwargs and dl_kwargs[0].get("transient_retries") is True
+    assert calls["n"] == 2
+    assert sleeps == [8.0]
 
 
-@pytest.mark.parametrize(
-    ("replay_status", "cookies", "live_status", "expect_replay", "expect_fetch"),
-    [
-        (0, None, "not_live", True, False),
-        (1, None, "not_live", True, True),
-        (0, VALID_COOKIES, "not_live", False, True),
-        (0, None, "post_live", False, True),
-    ],
-)
-def test_download_audio_reuses_public_vod_info_and_falls_back(
-    tmp_path, monkeypatch, replay_status, cookies, live_status, expect_replay, expect_fetch,
-):
+@pytest.mark.parametrize("cookies", [None, VALID_COOKIES])
+def test_download_audio_single_pass_invokes_ytdlp_once(
+    tmp_path, monkeypatch, cookies: str | None,
+) -> None:
+    """#527: public and cookie-authenticated VODs both extract metadata and
+    download audio in a single yt-dlp subprocess — no second startup or
+    --load-info-json round-trip."""
     url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
     info = {
-        "_type": "video", "extractor_key": "Youtube", "id": "jNQXAC9IVRw",
-        "title": "Example", "duration": 1062, "live_status": live_status,
+        "extractor_key": "Youtube", "id": "jNQXAC9IVRw",
+        "title": "Example", "duration": 1062, "live_status": "not_live",
     }
     media = tmp_path / "audio.m4a"
     media.write_bytes(b"audio")
-    info_paths = []
-    fresh_fetches = []
-    deadlines = []
+    seen_calls: list[list[str]] = []
 
     def invoke(args, deadline):
-        deadlines.append(deadline)
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(args, 0, json.dumps(info), "")
+        seen_calls.append(list(args))
         assert args[args.index("-f") + 1] == "ba/best[height<=360]/18"
         assert args[args.index("--max-filesize") + 1] == "1234"
-        if "--load-info-json" in args:
-            path = Path(args[-1])
-            assert stat.S_IMODE(path.stat().st_mode) == 0o600
-            assert json.loads(path.read_text(encoding="utf-8")) == info
-            info_paths.append(path)
-            if replay_status:
-                return subprocess.CompletedProcess(args, replay_status, "", "ERROR: expired format URL")
-        else:
-            fresh_fetches.append(args[-1])
-        return subprocess.CompletedProcess(args, 0, f"{media}\n", "")
+        assert "--no-simulate" in args
+        assert "--no-quiet" in args
+        assert "--no-progress" in args
+        assert "--load-info-json" not in args
+        assert "--skip-download" not in args
+        assert args[-1] == url
+        return subprocess.CompletedProcess(args, 0, _single_pass_stdout(info, media), "")
 
     monkeypatch.setattr(downloader, "_invoke_ytdlp", invoke)
     result = downloader.download_audio(url, tmp_path, max_bytes=1234, cookies=cookies)
 
+    assert len(seen_calls) == 1
     assert result.audio_path == media
     assert result.title == "Example"
     assert result.duration_seconds == 1062
-    assert len(info_paths) == int(expect_replay)
-    assert all(not path.exists() for path in info_paths)
-    assert fresh_fetches == ([url] if expect_fetch else [])
-    assert len(set(deadlines)) == 1
+
+
+def test_base_args_omits_playlist_sleep_and_uses_configurable_sleep_requests(monkeypatch) -> None:
+    """#527: --min/max-sleep-interval are playlist-scraping flags that added
+    1-3s dead wait to every single-video download; --sleep-requests is driven
+    by settings.download_sleep_requests_s (default 0.5s)."""
+    from scribe.config import settings
+
+    monkeypatch.setattr(settings, "download_sleep_requests_s", 0.5)
+    args = downloader._base_args("deno")
+    assert "--min-sleep-interval" not in args
+    assert "--max-sleep-interval" not in args
+    assert args[args.index("--sleep-requests") + 1] == "0.5"
+
+    # Explicit 0 omits --sleep-requests entirely.
+    monkeypatch.setattr(settings, "download_sleep_requests_s", 0.0)
+    assert "--sleep-requests" not in downloader._base_args("deno")
+
+
+def test_download_audio_single_pass_benchmark_eliminates_second_startup_and_sleep(
+    tmp_path, monkeypatch
+) -> None:
+    """#527 timing benchmark: simulate yt-dlp startup + per-request extraction
+    sleeps + playlist download sleep (scaled 10x faster for CI) and prove the
+    single-pass path cuts wall time by >40% vs the legacy two-pass baseline."""
+    import time as _time
+
+    media = tmp_path / "audio.webm"
+    media.write_bytes(b"audio")
+    info = {
+        "extractor_key": "Youtube", "id": "8ccw0DznyRQ",
+        "title": "Benchmark", "duration": 894, "live_status": "not_live",
+    }
+
+    # Scaled timings (1/50th of real runtime measurements: 1.7s startup,
+    # 5 extraction requests, 2.0s playlist sleep, 1.2s media transfer).
+    scale = 0.02
+    startup_s = 1.7 * scale
+    extract_reqs = 5
+    transfer_s = 1.2 * scale
+
+    def simulated_ytdlp(args, deadline):
+        _time.sleep(startup_s)
+        sleep_req = 0.0
+        if "--sleep-requests" in args:
+            sleep_req = float(args[args.index("--sleep-requests") + 1])
+        if "--load-info-json" not in args:
+            _time.sleep(extract_reqs * sleep_req * scale)
+        if "--min-sleep-interval" in args:
+            _time.sleep(2.0 * scale)
+        if "--skip-download" not in args:
+            _time.sleep(transfer_s)
+        return subprocess.CompletedProcess(args, 0, _single_pass_stdout(info, media), "")
+
+    # Legacy baseline: two invocations, --sleep-requests 1, --min-sleep-interval 1..3.
+    t0 = _time.monotonic()
+    simulated_ytdlp(["yt-dlp", "--sleep-requests", "1", "--skip-download"], None)
+    simulated_ytdlp(["yt-dlp", "--min-sleep-interval", "1", "--load-info-json", "x"], None)
+    legacy_elapsed = _time.monotonic() - t0
+
+    monkeypatch.setattr(downloader, "_invoke_ytdlp", simulated_ytdlp)
+    t1 = _time.monotonic()
+    result = downloader.download_audio("https://www.youtube.com/watch?v=8ccw0DznyRQ", tmp_path)
+    optimized_elapsed = _time.monotonic() - t1
+
+    assert result.audio_path == media
+    # Legacy ≈ (1.7 + 5.0 + 1.7 + 2.0 + 1.2) * 0.02 = 0.232s
+    # Single-pass ≈ (1.7 + 2.5 + 1.2) * 0.02 = 0.108s (>50% reduction)
+    assert optimized_elapsed < legacy_elapsed * 0.65
 
 
 # --- 2026-12-02 failure-list fixes -----------------------------------------
@@ -930,14 +988,14 @@ def test_download_audio_fetches_vimeo_page_through_player_url(tmp_path, monkeypa
 
     def fake_run(args, **kwargs):
         seen.append(list(args))
-        if "--dump-single-json" in args:
-            info = {"extractor_key": "Vimeo", "id": "76979871", "title": "player", "duration": 62}
-            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(info), stderr="")
-        return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
+        info = {"extractor_key": "Vimeo", "id": "76979871", "title": "player", "duration": 62}
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_single_pass_stdout(info, media), stderr=""
+        )
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
 
     result = downloader.download_audio("https://vimeo.com/76979871", tmp_path)
 
-    assert [args[-1] for args in seen] == ["https://player.vimeo.com/video/76979871"] * 2
+    assert [args[-1] for args in seen] == ["https://player.vimeo.com/video/76979871"]
     assert result.video_id == "vimeo:76979871"

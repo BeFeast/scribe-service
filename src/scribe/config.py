@@ -199,6 +199,12 @@ class Settings(BaseSettings):
     # unchanged; a value <= 0 disables the cap (tests/canary only).
     download_max_bytes: int = 2 * 1024 * 1024 * 1024
 
+    # Pause (seconds) between yt-dlp HTTP requests during metadata extraction
+    # (--sleep-requests). Preserves polite per-request pacing without the
+    # legacy 1s-per-request + 1-3s playlist-scraping download sleep (#527).
+    # Values <= 0 omit --sleep-requests.
+    download_sleep_requests_s: float = 0.5
+
     # Vast.ai — whisper only
     vast_api_key: str = ""
     transcribe_timeout_secs: int = 1800

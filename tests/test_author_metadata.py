@@ -74,21 +74,20 @@ def test_download_audio_populates_author_fields(tmp_path, monkeypatch):
     media.write_text("audio", encoding="utf-8")
 
     def fake_run(args, **kwargs):
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(
-                args, 0,
-                stdout=json.dumps({
-                    "extractor_key": "Youtube",
-                    "id": "abcDEF12345",
-                    "title": "Marques Brownlee - Tech Review | Facebook",
-                    "duration": 600,
-                    "uploader": "Marques Brownlee",
-                    "uploader_id": "@mkbhd",
-                    "channel_url": "https://www.youtube.com/@mkbhd",
-                }),
-                stderr="",
-            )
-        return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
+        meta = json.dumps({
+            "extractor_key": "Youtube",
+            "id": "abcDEF12345",
+            "title": "Marques Brownlee - Tech Review | Facebook",
+            "duration": 600,
+            "uploader": "Marques Brownlee",
+            "uploader_id": "@mkbhd",
+            "channel_url": "https://www.youtube.com/@mkbhd",
+        })
+        return subprocess.CompletedProcess(
+            args, 0,
+            stdout=f"SCRIBE_META:{meta}\nSCRIBE_FILE:{media}\n",
+            stderr="",
+        )
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
     result = downloader.download_audio("https://youtu.be/abcDEF12345", tmp_path)
@@ -107,11 +106,12 @@ def test_download_audio_normalizes_facebook_caption(tmp_path, monkeypatch):
     raw = "9.9K views · 61 reactions | " + "Shared memory for AI agents. " * 50 + "| Sergey Pimenov"
 
     def fake_run(args, **kwargs):
-        if "--dump-single-json" in args:
-            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
-                "extractor_key": "FacebookReel", "id": "722", "title": raw, "uploader": "Sergey Pimenov",
-            }), stderr="")
-        return subprocess.CompletedProcess(args, 0, stdout=f"{media}\n", stderr="")
+        meta = json.dumps({
+            "extractor_key": "FacebookReel", "id": "722", "title": raw, "uploader": "Sergey Pimenov",
+        })
+        return subprocess.CompletedProcess(
+            args, 0, stdout=f"SCRIBE_META:{meta}\nSCRIBE_FILE:{media}\n", stderr="",
+        )
 
     monkeypatch.setattr(downloader, "_run_ytdlp", fake_run)
     result = downloader.download_audio("https://example.com/shared/722", tmp_path)

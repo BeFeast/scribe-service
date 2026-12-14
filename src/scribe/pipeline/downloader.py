@@ -201,6 +201,19 @@ _LIVE_GATES = {
     ),
 }
 
+# Single-pass yt-dlp markers (#527). `pre_process` runs before `--match-filter`,
+# so `SCRIBE_META:` is emitted even when live/upcoming streams are skipped or a
+# `post_live` download 403s. `!=?` passes entries where `live_status` is absent
+# or null (non-YouTube extractors and direct media URLs).
+_META_PREFIX = "SCRIBE_META:"
+_FILE_PREFIX = "SCRIBE_FILE:"
+_LIVE_MATCH_FILTER = "live_status!=?is_live & live_status!=?is_upcoming"
+_META_PRINT_TEMPLATE = (
+    f"pre_process:{_META_PREFIX}%(.{{id,extractor_key,extractor,title,duration,"
+    "channel,uploader,creator,uploader_id,channel_id,channel_url,uploader_url,live_status})j"
+)
+_FILE_PRINT_TEMPLATE = f"after_move:{_FILE_PREFIX}%(filepath)s"
+
 
 class DownloadError(RuntimeError):
     """Raised when the download stage cannot produce audio.
@@ -338,7 +351,13 @@ def normalized_video_key(extractor: str | None, media_id: str | None) -> str | N
     return f"{provider}:{media_id}"
 
 
-def _base_args(deno_path: str, pot_base_url: str | None = None) -> list[str]:
+def _base_args(
+    deno_path: str,
+    pot_base_url: str | None = None,
+    sleep_requests_seconds: float | None = None,
+) -> list[str]:
+    if sleep_requests_seconds is None:
+        sleep_requests_seconds = settings.download_sleep_requests_s
     args = [
         "yt-dlp",
         "--no-playlist",
@@ -347,10 +366,9 @@ def _base_args(deno_path: str, pot_base_url: str | None = None) -> list[str]:
         "--no-update",
         "--remote-components", "ejs:github",
         "--js-runtimes", f"deno:{deno_path}",
-        "--sleep-requests", "1",
-        "--min-sleep-interval", "1",
-        "--max-sleep-interval", "3",
     ]
+    if sleep_requests_seconds and sleep_requests_seconds > 0:
+        args += ["--sleep-requests", f"{sleep_requests_seconds:g}"]
     if pot_base_url:
         # The bgutil-ytdlp-pot-provider plugin (#309) reads its provider
         # endpoint from this extractor arg; the plugin auto-loads from the
@@ -430,6 +448,27 @@ def _invoke_ytdlp(
     return subprocess.CompletedProcess(args, proc.returncode, stdout=out, stderr=err)
 
 
+def _parse_single_pass_stdout(stdout: str) -> tuple[dict | None, str | None]:
+    """Extract the last ``SCRIBE_META:`` JSON dict and ``SCRIBE_FILE:`` path
+    from a single-pass yt-dlp invocation's stdout."""
+    info: dict | None = None
+    filepath: str | None = None
+    for line in (stdout or "").splitlines():
+        if line.startswith(_META_PREFIX):
+            raw = line[len(_META_PREFIX):].strip()
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                info = parsed
+        elif line.startswith(_FILE_PREFIX):
+            candidate = line[len(_FILE_PREFIX):].strip()
+            if candidate:
+                filepath = candidate
+    return info, filepath
+
+
 def _run_ytdlp(
     args: list[str], *, deadline: float | None = None, transient_retries: bool = True
 ) -> subprocess.CompletedProcess:
@@ -444,8 +483,9 @@ def _run_ytdlp(
     is close so the timeout is honoured even inside the bot-wall retry loop.
 
     ``transient_retries=False`` disables the backoff loop so every failure
-    bails on the first attempt (#437: a `post_live` VOD 403s until YouTube
-    finishes processing — minutes, not the seconds backoff can bridge).
+    bails on the first attempt. A ``post_live`` VOD detected in ``pre_process``
+    stdout also bails on the first attempt with ``post_live_processing`` (#437:
+    YouTube 403s for minutes until processing finishes).
     """
     last: subprocess.CompletedProcess | None = None
     total_slept = 0.0
@@ -455,6 +495,13 @@ def _run_ytdlp(
             return last
         stderr = last.stderr or ""
         reason = classify_ytdlp_failure(stderr)
+        meta_info, _ = _parse_single_pass_stdout(last.stdout or "")
+        if (
+            meta_info is not None
+            and meta_info.get("live_status") == "post_live"
+            and reason in _TRANSIENT_RETRY_REASONS
+        ):
+            raise DownloadError(_POST_LIVE_MESSAGE, reason=REASON_POST_LIVE_PROCESSING)
         if not transient_retries or reason not in _TRANSIENT_RETRY_REASONS or attempt >= MAX_TRIES:
             break
         delay = _backoff_delay(attempt)
@@ -513,27 +560,6 @@ def _cookies_tempfile(blob: str | None):
             pass
 
 
-def _download_from_info(
-    args: list[str], info_json: str, dest_dir: Path, deadline: float | None,
-) -> subprocess.CompletedProcess | None:
-    """Try the fresh formats once. The caller can re-extract if they fail."""
-    try:
-        # The metadata contains signed media URLs. Keep it private and local
-        # to this attempt, and remove it even if yt-dlp fails.
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=dest_dir, suffix=".info.json",
-        ) as info_file:
-            info_file.write(info_json)
-            info_file.flush()
-            result = _invoke_ytdlp([*args, "--load-info-json", info_file.name], deadline)
-    except OSError:
-        return None
-
-    if result.returncode == 0 and (result.stdout.strip() or TOO_LARGE_RE.search(result.stderr or "")):
-        return result
-    return None
-
-
 def download_audio(
     url: str,
     dest_dir: Path,
@@ -546,10 +572,14 @@ def download_audio(
 ) -> DownloadResult:
     """Download the audio stream of `url` into `dest_dir`, return metadata + path.
 
+    Runs a single-pass yt-dlp invocation (#527) that emits compact metadata in
+    `pre_process`, gates live/upcoming streams via `--match-filter` before any
+    media fetch (#437), and downloads the raw audio stream without a second
+    subprocess startup or re-extraction.
+
     When ``cookies`` is provided, the blob is written to a 0600 temp
-    file and passed to both yt-dlp invocations via ``--cookies``. The
-    temp is deleted on the way out of this function whether the
-    download succeeded or raised.
+    file and passed to yt-dlp via ``--cookies``. The temp is deleted on the
+    way out of this function whether the download succeeded or raised.
 
     ``pot_base_url`` is forwarded to the bgutil-ytdlp-pot-provider plugin
     (#309) as ``--extractor-args "youtubepot-bgutilhttp:base_url=…"``. When
@@ -585,18 +615,55 @@ def download_audio(
     )
     base = _base_args(deno_path, pot_base_url=pot_base_url)
     fetch_url = ytdlp_input_url(url)
+    out_tmpl = str(dest_dir / "%(id)s.%(ext)s")
 
     with _cookies_tempfile(cookies) as cookies_path:
         cookie_args = ["--cookies", cookies_path] if cookies_path is not None else []
+        # Single-pass extraction + raw audio download (no -x / ffmpeg;
+        # ffmpeg.py resamples). SABR-throttled videos are served as thousands
+        # of tiny fragments at ~150 KiB/s per connection (#433); parallel
+        # fragment fetches restore usable throughput (measured 4.2x) and are a
+        # no-op for direct URLs. `--no-simulate` overrides `--print`'s implicit
+        # simulate mode; `--no-quiet --no-progress` keeps `--max-filesize`
+        # notices visible without progress-bar spam.
+        download_args = [
+            *base, *cookie_args, *size_args,
+            "--no-simulate", "--no-quiet", "--no-progress",
+            "--match-filter", _LIVE_MATCH_FILTER,
+            "--concurrent-fragments", "4",
+            "-f", "ba/best[height<=360]/18",
+            "-o", out_tmpl,
+            "--print", _META_PRINT_TEMPLATE,
+            "--print", _FILE_PRINT_TEMPLATE,
+            fetch_url,
+        ]
+        dl = _run_ytdlp(download_args, deadline=deadline)
+        info, filepath = _parse_single_pass_stdout(dl.stdout)
+        if info is None:
+            raise DownloadError("video extraction failed: yt-dlp returned invalid metadata")
 
-        meta = _run_ytdlp(
-            [*base, *cookie_args, "--skip-download", "--dump-single-json", fetch_url], deadline=deadline,
-        )
-        try:
-            info_json = meta.stdout.strip().splitlines()[-1]
-            info = json.loads(info_json)
-        except (IndexError, json.JSONDecodeError) as exc:
-            raise DownloadError("video extraction failed: yt-dlp returned invalid metadata") from exc
+        # Live-lifecycle gate (#437). `--match-filter` already prevented any
+        # media fetch for `is_upcoming`/`is_live`; surface the typed error now.
+        live_status = info.get("live_status")
+        if live_status in _LIVE_GATES:
+            gate_reason, gate_message = _LIVE_GATES[live_status]
+            raise DownloadError(gate_message, reason=gate_reason)
+
+        # yt-dlp may abort an oversize download with rc=0, emitting the
+        # max-filesize notice and printing no filepath (#416). Guard the
+        # missing-filepath case and surface a typed too_large error instead of
+        # a generic failure so the size limit fails with an actionable reason.
+        if not filepath:
+            if TOO_LARGE_RE.search(dl.stderr or "") or TOO_LARGE_RE.search(dl.stdout or ""):
+                raise DownloadError(
+                    f"media exceeds the {max_bytes} byte download limit",
+                    reason=REASON_TOO_LARGE,
+                )
+            raise DownloadError("yt-dlp produced no output file")
+        audio_path = Path(filepath)
+        if not audio_path.is_file():
+            raise DownloadError(f"yt-dlp reported {audio_path} but the file is missing")
+
         video_id = normalized_video_key(info.get("extractor_key"), info.get("id")) or initial_video_key(url)
         raw_title = info.get("title") or url
         author_name, author_handle, author_url, source_platform = _author_from_info(info)
@@ -606,62 +673,6 @@ def download_audio(
             duration_seconds: int | None = int(float(duration))
         except (ValueError, TypeError):
             duration_seconds = None
-
-        # Live-lifecycle gate (#437). An upcoming/in-progress stream can never
-        # yield a full recording now, so fail before fetching any media.
-        live_status = info.get("live_status")
-        if live_status in _LIVE_GATES:
-            gate_reason, gate_message = _LIVE_GATES[live_status]
-            raise DownloadError(gate_message, reason=gate_reason)
-
-        # Download the raw audio stream only (no -x / ffmpeg). ffmpeg.py resamples.
-        out_tmpl = str(dest_dir / "%(id)s.%(ext)s")
-        # SABR-throttled videos are served as thousands of tiny fragments at
-        # ~150 KiB/s per connection (#433); parallel fragment fetches restore
-        # usable throughput (measured 4.2x) and are a no-op for direct URLs.
-        # A `post_live` VOD gets one attempt without the transient-retry loop:
-        # if YouTube still 403s it, the wait is minutes long and the user
-        # should be told to resubmit rather than watch backoff burn.
-        download_args = [
-            *base, *cookie_args, *size_args, "--concurrent-fragments", "4",
-            "-f", "ba/best[height<=360]/18", "-o", out_tmpl, "--print", "after_move:filepath",
-        ]
-        dl = None
-        if (
-            cookies_path is None
-            and info.get("extractor_key") == "Youtube"
-            and info.get("_type") == "video"
-            and live_status == "not_live"
-        ):
-            # Reuse the formats from the existing probe for a public VOD.
-            # If they no longer work, extract a fresh set via the usual path.
-            dl = _download_from_info(download_args, info_json, dest_dir, deadline)
-        if dl is None:
-            try:
-                dl = _run_ytdlp(
-                    [*download_args, fetch_url], deadline=deadline, transient_retries=live_status != "post_live",
-                )
-            except DownloadError as exc:
-                if live_status == "post_live" and exc.reason in _TRANSIENT_RETRY_REASONS:
-                    raise DownloadError(
-                        _POST_LIVE_MESSAGE, reason=REASON_POST_LIVE_PROCESSING
-                    ) from exc
-                raise
-        # yt-dlp may abort an oversize download with rc=0, emitting the
-        # max-filesize notice to stderr and printing no filepath (#416). Guard
-        # the empty-output case and surface a typed too_large error instead of
-        # an IndexError so the size limit fails with an actionable reason.
-        printed = dl.stdout.strip().splitlines()
-        if not printed:
-            if TOO_LARGE_RE.search(dl.stderr or ""):
-                raise DownloadError(
-                    f"media exceeds the {max_bytes} byte download limit",
-                    reason=REASON_TOO_LARGE,
-                )
-            raise DownloadError("yt-dlp produced no output file")
-        audio_path = Path(printed[-1])
-        if not audio_path.is_file():
-            raise DownloadError(f"yt-dlp reported {audio_path} but the file is missing")
 
         return DownloadResult(
             audio_path=audio_path,
