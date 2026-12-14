@@ -6,6 +6,12 @@
       "matchPackageNames": ["postgres"],
       "allowedVersions": "<19",
       "description": "Pin postgres major version to 18 to match production db-dev-postgres (18.1)"
+    },
+    {
+      "matchDatasources": ["pypi"],
+      "matchPackageNames": ["yt-dlp"],
+      "enabled": false,
+      "description": "yt-dlp is bumped by .github/workflows/ytdlp-bump.yml (3-day release age, uv.lock regenerated, download canary on deploy); Renovate PRs for it duplicate that and fail the uv.lock artifact update"
     }
   ]
 }
