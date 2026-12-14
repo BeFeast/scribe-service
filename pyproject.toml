@@ -22,7 +22,7 @@ dependencies = [
     # YouTube JS challenges do not depend on a GitHub fetch at runtime.
     # .github/workflows/ytdlp-bump.yml opens a bump PR weekly; the
     # scribe_ytdlp_version_age_days gauge shows how stale the pin is.
-    "yt-dlp[default]==2026.12.6",
+    "yt-dlp[default]==2026.12.12",
     # Impersonation backend for extractors that require it (Dailymotion and
     # others, #525). Kept as its own line so ytdlp-bump.yml's sed on the pin
     # above keeps working; range follows yt-dlp's `curl-cffi` extra.
