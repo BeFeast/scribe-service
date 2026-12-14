@@ -82,6 +82,7 @@ def test_vast_failure_completes_job_via_openai_fallback(db_session, monkeypatch,
 
     spend_before = _spend(transcribe_providers.metrics, provider="openai")
     worker_loop.process_job(db_session, job)
+    transcribe_providers._wait_for_subscription_refresh()
 
     db_session.refresh(job)
     transcript = db_session.query(Transcript).filter_by(job_id=job.id).one()
@@ -173,6 +174,7 @@ def test_elevenlabs_job_persists_segments_credits_and_counts_toward_cap(db_sessi
     db_session.add(job)
     db_session.commit()
     worker_loop.process_job(db_session, job)
+    transcribe_providers._wait_for_subscription_refresh()
 
     db_session.refresh(job)
     transcript = db_session.query(Transcript).filter_by(job_id=job.id).one()
@@ -296,6 +298,7 @@ def test_elevenlabs_job_rejects_video_only_before_transcribing(db_session, monke
     db_session.commit()
 
     worker_loop.process_job(db_session, job)
+    transcribe_providers._wait_for_subscription_refresh()
     db_session.refresh(job)
     assert job.status == JobStatus.failed
     assert job.error is not None

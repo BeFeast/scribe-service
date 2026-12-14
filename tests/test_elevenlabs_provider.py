@@ -2,6 +2,8 @@
 guards and the fallback classification the chain relies on."""
 from __future__ import annotations
 
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -166,6 +168,7 @@ def test_defaults() -> None:
     assert s.elevenlabs_api_key == ""
     assert s.elevenlabs_model == "scribe_v3"
     assert s.elevenlabs_diarize is True
+    assert s.elevenlabs_compress_over_mb == pytest.approx(32.0)
     assert s.elevenlabs_monthly_credit_cap_fraction == pytest.approx(0.80)
     assert s.elevenlabs_monthly_credit_cap == 0
     assert s.elevenlabs_account_reserve_fraction == pytest.approx(0.10)
@@ -249,6 +252,7 @@ def test_reservation_settled_with_billed_credits(monkeypatch, tmp_path) -> None:
     calls = _install(monkeypatch, sub=[_Resp(200, _sub()), _Resp(200, _sub(used=15_037))])
     budget = _Budget(used=1_000)
     result = ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
+    transcribe_providers._wait_for_subscription_refresh()
     assert [method for method, _, _ in calls] == ["GET", "POST", "GET"]
     assert budget.calls[0]["available"] == 106_000 - 12_100
     assert metrics.elevenlabs_credits_remaining._value.get() == 105_963
@@ -364,7 +368,7 @@ def test_slices_offset_times_and_prefix_speakers(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", fake_prepare)
     _install(monkeypatch)
     result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
-    assert seen["compress"] == int(8.0 * 1024 * 1024)
+    assert seen["compress"] == int(32.0 * 1024 * 1024)
     assert seen["max_bytes"] == int(500.0 * 1024 * 1024)
     assert [s["speaker"] for s in result.segments] == [
         "c1_speaker_0", "c1_speaker_1", "c2_speaker_0", "c2_speaker_1",
@@ -687,3 +691,301 @@ def test_pro_plan_limit_flows_into_reservation(monkeypatch, tmp_path) -> None:
     ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(_request(tmp_path))
     assert budget.calls[0]["monthly_cap"] == 480_000
     assert budget.calls[0]["available"] == 500_000 - 60_000
+
+
+def test_direct_passthrough_for_typical_20min_youtube_audio(monkeypatch, tmp_path) -> None:
+    """A ~20 MB (20-min @ 128 kbps) YouTube webm uploads directly without ffmpeg re-encode (#527)."""
+    calls = _install(monkeypatch)
+    src = tmp_path / "video.webm"
+    # Sparse 20 MiB file: real st_size without writing 20 MiB of disk blocks,
+    # and we stub read_bytes so the test stays fast and low-memory.
+    with src.open("wb") as fh:
+        fh.truncate(20 * 1024 * 1024)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: b"webm-20mb-stub" if self == src else b"")
+
+    def fail_encode(*_a, **_k):
+        raise AssertionError("ffmpeg Opus re-encode should not run for <= 32 MB audio-only source")
+
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "_encode_opus", fail_encode)
+    req = TranscribeRequest(
+        wav=None,
+        title="20-min Talk",
+        source_url="https://youtu.be/abc12345678",
+        duration_seconds=1200,
+        source_audio=src,
+        source_has_video=False,
+        workdir=tmp_path / "work",
+    )
+    ElevenLabsTranscribeProvider(_settings()).transcribe(req)
+    post = next(c for c in calls if c[0] == "POST")
+    filename, _payload, content_type = post[2]["files"]["file"]
+    assert filename == "video.webm"
+    assert content_type == "audio/webm"
+
+
+def test_post_transcribe_subscription_refresh_runs_off_critical_path(monkeypatch, tmp_path) -> None:
+    """Post-transcribe GET /v1/user/subscription must not block transcribe() return (#527)."""
+    release_refresh = threading.Event()
+    refresh_started = threading.Event()
+    get_count = 0
+
+    def fake_get(url, **kwargs):
+        nonlocal get_count
+        get_count += 1
+        if get_count == 1:
+            return _Resp(200, _sub(used=15_000))
+        refresh_started.set()
+        release_refresh.wait(timeout=2.0)
+        return _Resp(200, _sub(used=15_368))
+
+    monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
+    monkeypatch.setattr(
+        transcribe_providers.httpx, "post",
+        lambda url, **kwargs: _Resp(200, _stt_payload(audio_duration_secs=1200.0)),
+    )
+
+    budget = _Budget()
+    t0 = time.monotonic()
+    result = ElevenLabsTranscribeProvider(_settings(), budget=budget).transcribe(
+        _request(tmp_path, duration=1200)
+    )
+    elapsed = time.monotonic() - t0
+
+    # transcribe() returned without waiting for the blocked refresh GET.
+    assert elapsed < 0.5
+    assert result.credits == 368
+    assert budget.settled == {1: 368}
+    assert refresh_started.wait(timeout=2.0)
+    release_refresh.set()
+    transcribe_providers._wait_for_subscription_refresh()
+    assert metrics.elevenlabs_credits_remaining._value.get() == 121_000 - 15_368
+
+
+def test_post_transcribe_subscription_refresh_error_is_isolated(monkeypatch, tmp_path) -> None:
+    """A failure in the background subscription refresh never fails or leaks out of transcribe()."""
+    get_count = 0
+
+    def fake_get(url, **kwargs):
+        nonlocal get_count
+        get_count += 1
+        if get_count == 1:
+            return _Resp(200, _sub())
+        raise httpx.ConnectError("transient network blip")
+
+    monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
+    monkeypatch.setattr(
+        transcribe_providers.httpx, "post",
+        lambda url, **kwargs: _Resp(200, _stt_payload()),
+    )
+
+    result = ElevenLabsTranscribeProvider(_settings(), budget=_Budget()).transcribe(_request(tmp_path))
+    transcribe_providers._wait_for_subscription_refresh()
+    assert result.credits == 37
+
+
+def test_latency_benchmark_20min_elevenlabs_job(monkeypatch, tmp_path) -> None:
+    """Scaled timing benchmark proving latency win over the 8 MB re-encode + sync refresh baseline (#527).
+
+    Uses 1:50 scaled realistic delays matching PROD v0.32.12 measurements:
+      - Opus CPU re-encode for ~20-min audio: ~20s -> 0.40s
+      - ElevenLabs subscription GET:          ~1.5s -> 0.03s
+      - ElevenLabs speech-to-text POST:      ~11.0s -> 0.22s
+    """
+    encode_delay = 0.40
+    sub_get_delay = 0.03
+    stt_post_delay = 0.22
+
+    src = tmp_path / "talk-20m.webm"
+    with src.open("wb") as fh:
+        fh.truncate(20 * 1024 * 1024)
+    real_read_bytes = Path.read_bytes
+    monkeypatch.setattr(
+        Path, "read_bytes",
+        lambda self: b"webm-20mb-stub" if self == src else real_read_bytes(self),
+    )
+
+    encode_calls = 0
+
+    def fake_encode(audio_src: Path, dest: Path, **_kwargs) -> Path:
+        nonlocal encode_calls
+        encode_calls += 1
+        time.sleep(encode_delay)
+        dest.write_bytes(b"ogg-stub")
+        return dest
+
+    def fake_get(url, **kwargs):
+        time.sleep(sub_get_delay)
+        return _Resp(200, _sub())
+
+    def fake_post(url, **kwargs):
+        time.sleep(stt_post_delay)
+        return _Resp(200, _stt_payload(audio_duration_secs=1200.0))
+
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "_encode_opus", fake_encode)
+    monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
+    monkeypatch.setattr(transcribe_providers.httpx, "post", fake_post)
+
+    def _make_req(name: str) -> TranscribeRequest:
+        return TranscribeRequest(
+            wav=None,
+            title="20m Talk",
+            source_url="https://youtu.be/abc12345678",
+            duration_seconds=1200,
+            source_audio=src,
+            source_has_video=False,
+            workdir=tmp_path / name,
+        )
+
+    # Baseline (old 8 MB threshold + synchronous post-transcribe refresh):
+    old_provider = ElevenLabsTranscribeProvider(
+        _settings(elevenlabs_compress_over_mb=8.0), budget=_Budget()
+    )
+    t0 = time.monotonic()
+    old_provider.transcribe(_make_req("baseline"))
+    transcribe_providers._wait_for_subscription_refresh()  # simulate prior synchronous wait
+    baseline_s = time.monotonic() - t0
+    assert encode_calls == 1
+
+    # Optimized (default 32 MB threshold + async post-transcribe refresh):
+    new_provider = ElevenLabsTranscribeProvider(_settings(), budget=_Budget())
+    t1 = time.monotonic()
+    new_provider.transcribe(_make_req("optimized"))
+    optimized_s = time.monotonic() - t1
+    transcribe_providers._wait_for_subscription_refresh()
+    assert encode_calls == 1  # no encode on optimized path
+
+    # Optimized path avoids both the 0.40s Opus encode and the 0.03s post-STT GET.
+    assert baseline_s - optimized_s >= 0.35
+    assert optimized_s < baseline_s * 0.55
+
+
+def test_subscription_refresh_coalesces_inflight_thread(monkeypatch) -> None:
+    """Concurrent refresh triggers do not accumulate daemon threads."""
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def fake_get(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(timeout=2.0)
+        return _Resp(200, _sub(used=20_000))
+
+    monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
+    provider = ElevenLabsTranscribeProvider(_settings())
+
+    provider._schedule_subscription_refresh()
+    assert started.wait(timeout=2.0)
+    first_thread = transcribe_providers._subscription_refresh_thread
+    provider._schedule_subscription_refresh()
+    provider._schedule_subscription_refresh()
+    assert transcribe_providers._subscription_refresh_thread is first_thread
+
+    release.set()
+    transcribe_providers._wait_for_subscription_refresh()
+    # Triggers during the in-flight read collapse into one trailing read, so
+    # the spend settled after the first GET started still reaches the gauges.
+    assert calls == 2
+    assert transcribe_providers._subscription_refresh_thread is None
+    assert transcribe_providers._subscription_refresh_pending is False
+
+
+def test_subscription_refresh_single_flight_under_concurrent_triggers(monkeypatch) -> None:
+    """Jobs settling at once from many threads never run two GETs together."""
+    release = threading.Event()
+    in_flight = 0
+    max_in_flight = 0
+    calls = 0
+    guard = threading.Lock()
+
+    def fake_get(url, **kwargs):
+        nonlocal in_flight, max_in_flight, calls
+        with guard:
+            calls += 1
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        release.wait(timeout=2.0)
+        with guard:
+            in_flight -= 1
+        return _Resp(200, _sub(used=20_000))
+
+    monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
+    provider = ElevenLabsTranscribeProvider(_settings())
+    barrier = threading.Barrier(16)
+
+    def trigger() -> None:
+        barrier.wait(timeout=2.0)
+        provider._schedule_subscription_refresh()
+
+    workers = [threading.Thread(target=trigger) for _ in range(16)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(timeout=2.0)
+    release.set()
+    transcribe_providers._wait_for_subscription_refresh()
+    assert max_in_flight == 1
+    assert 1 <= calls <= 2
+    assert transcribe_providers._subscription_refresh_thread is None
+
+
+def test_background_refresh_does_not_overwrite_newer_reserve_snapshot(monkeypatch, tmp_path) -> None:
+    """A slow post-STT refresh must not roll back the next job's ledger-time read."""
+    first_started = threading.Event()
+    release_first = threading.Event()
+    calls = 0
+
+    def fake_get(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            release_first.wait(timeout=2.0)
+            return _Resp(200, _sub(used=10_000))  # stale: started before the reserve read
+        return _Resp(200, _sub(used=30_000))
+
+    monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
+    provider = ElevenLabsTranscribeProvider(_settings(), budget=_Budget())
+
+    provider._schedule_subscription_refresh()
+    assert first_started.wait(timeout=2.0)
+    provider._reserve(100)
+    assert metrics.elevenlabs_credits_remaining._value.get() == 121_000 - 30_000
+
+    release_first.set()
+    transcribe_providers._wait_for_subscription_refresh()
+    assert metrics.elevenlabs_credits_remaining._value.get() == 121_000 - 30_000
+    assert transcribe_providers.last_elevenlabs_subscription().used == 30_000
+
+
+def test_subscription_observe_ignores_stale_out_of_order_response(monkeypatch) -> None:
+    """A slower earlier subscription GET must not overwrite a newer gauge reading."""
+    first_started = threading.Event()
+    release_first = threading.Event()
+    calls = 0
+
+    def fake_get(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            release_first.wait(timeout=2.0)
+            return _Resp(200, _sub(used=10_000))  # stale earlier response
+        return _Resp(200, _sub(used=25_000))  # newer response
+
+    monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
+    provider = ElevenLabsTranscribeProvider(_settings())
+
+    provider._schedule_subscription_refresh()
+    assert first_started.wait(timeout=2.0)
+
+    # Newer synchronous fetch completes while the background refresh is still in flight.
+    provider.fetch_subscription()
+    assert metrics.elevenlabs_credits_remaining._value.get() == 121_000 - 25_000
+
+    # Stale earlier response finishes later and must not roll back the gauges.
+    release_first.set()
+    transcribe_providers._wait_for_subscription_refresh()
+    assert metrics.elevenlabs_credits_remaining._value.get() == 121_000 - 25_000
+    assert transcribe_providers.last_elevenlabs_subscription().used == 25_000

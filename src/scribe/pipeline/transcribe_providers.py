@@ -43,6 +43,7 @@ from __future__ import annotations
 import calendar
 import logging
 import math
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -898,18 +899,48 @@ class ElevenLabsSubscription:
 
 
 # Last observed subscription, for the ops rollcall; alert sent per period.
+_elevenlabs_state_lock = threading.Lock()
 _last_subscription: ElevenLabsSubscription | None = None
 _alerted_periods: set[datetime] = set()
+_subscription_refresh_thread: threading.Thread | None = None
+_subscription_refresh_pending = False
+# Every subscription read takes a sequence number before its GET; _observe drops
+# a response older than the newest one already applied, so a slow background
+# refresh cannot overwrite a fresher snapshot (decisions 12.12).
+_subscription_fetch_seq = 0
+_subscription_applied_seq = 0
+
+
+def _next_subscription_seq() -> int:
+    global _subscription_fetch_seq
+    with _elevenlabs_state_lock:
+        _subscription_fetch_seq += 1
+        return _subscription_fetch_seq
 
 
 def last_elevenlabs_subscription() -> ElevenLabsSubscription | None:
-    return _last_subscription
+    with _elevenlabs_state_lock:
+        return _last_subscription
+
+
+def _wait_for_subscription_refresh(timeout: float = 5.0) -> None:
+    """Wait for any in-flight background ElevenLabs subscription refresh."""
+    with _elevenlabs_state_lock:
+        thread = _subscription_refresh_thread
+    if thread is not None:
+        thread.join(timeout=timeout)
 
 
 def _reset_elevenlabs_state_for_test() -> None:
-    global _last_subscription
-    _last_subscription = None
-    _alerted_periods.clear()
+    global _last_subscription, _subscription_fetch_seq, _subscription_applied_seq
+    global _subscription_refresh_pending
+    _wait_for_subscription_refresh()
+    with _elevenlabs_state_lock:
+        _last_subscription = None
+        _subscription_refresh_pending = False
+        _alerted_periods.clear()
+        _subscription_fetch_seq = 0
+        _subscription_applied_seq = 0
 
 
 @dataclass(frozen=True)
@@ -976,8 +1007,9 @@ class ElevenLabsTranscribeProvider:
         return f"{self._settings.elevenlabs_base_url.rstrip('/')}{path}"
 
     def fetch_subscription(self) -> ElevenLabsSubscription:
+        seq = _next_subscription_seq()
         sub = self._read_subscription()
-        self._observe(sub)
+        self._observe(sub, seq=seq)
         return sub
 
     def _read_subscription(self) -> ElevenLabsSubscription:
@@ -1004,18 +1036,25 @@ class ElevenLabsTranscribeProvider:
         )
         return ElevenLabsSubscription(used=used, limit=limit, resets_at=resets_at)
 
-    def _observe(self, sub: ElevenLabsSubscription) -> None:
-        global _last_subscription
-        _last_subscription = sub
-        metrics.elevenlabs_credits_remaining.set(sub.remaining)
-        metrics.elevenlabs_credits_limit.set(sub.limit)
+    def _observe(self, sub: ElevenLabsSubscription, *, seq: int | None = None) -> None:
+        global _last_subscription, _subscription_applied_seq
+        should_alert = False
         fraction = float(self._settings.elevenlabs_alert_remaining_fraction)
-        if sub.limit <= 0 or fraction <= 0 or sub.remaining >= sub.limit * fraction:
+        with _elevenlabs_state_lock:
+            if seq is not None:
+                if seq < _subscription_applied_seq:
+                    return
+                _subscription_applied_seq = seq
+            _last_subscription = sub
+            metrics.elevenlabs_credits_remaining.set(sub.remaining)
+            metrics.elevenlabs_credits_limit.set(sub.limit)
+            if sub.limit > 0 and fraction > 0 and sub.remaining < sub.limit * fraction:
+                period = sub.period_start
+                if period not in _alerted_periods:
+                    _alerted_periods.add(period)
+                    should_alert = True
+        if not should_alert:
             return
-        period = sub.period_start
-        if period in _alerted_periods:
-            return
-        _alerted_periods.add(period)
         resets = sub.resets_at.date().isoformat() if sub.resets_at else "unknown"
         message = (
             f"Scribe: ElevenLabs credits low — {sub.remaining} of {sub.limit} left "
@@ -1027,6 +1066,54 @@ class ElevenLabsTranscribeProvider:
             "remaining": sub.remaining, "limit": sub.limit, "resets": resets,
         })
         send_admin_alert(message)
+
+    def _schedule_subscription_refresh(self) -> None:
+        """Refresh subscription gauges/alerts off the critical path (#527).
+
+        Credit settlement has already persisted in the ledger and the next job
+        reads `/v1/user/subscription` fresh under the ledger lock, so waiting
+        synchronously for this telemetry GET only delays transcript persistence
+        and summarization. Coalesced to at most one in-flight daemon thread so
+        slow responses cannot accumulate threads. A request that arrives while
+        a refresh is in flight marks it pending, and the running thread reads
+        once more, so the last settled job's spend always reaches the gauges.
+        """
+        global _subscription_refresh_thread, _subscription_refresh_pending
+
+        def _refresh() -> None:
+            global _subscription_refresh_thread, _subscription_refresh_pending
+            while True:
+                try:
+                    self.fetch_subscription()
+                except TranscribeProviderError as exc:
+                    log.info(
+                        "scribe.transcribe.elevenlabs_subscription_refresh_failed",
+                        extra={"details": str(exc)},
+                    )
+                except Exception as exc:  # noqa: BLE001 — telemetry must never crash a background thread
+                    log.warning(
+                        "scribe.transcribe.elevenlabs_subscription_refresh_failed",
+                        extra={"details": f"{type(exc).__name__}: {exc}"},
+                    )
+                with _elevenlabs_state_lock:
+                    if _subscription_refresh_pending:
+                        _subscription_refresh_pending = False
+                        continue
+                    if _subscription_refresh_thread is threading.current_thread():
+                        _subscription_refresh_thread = None
+                    return
+
+        with _elevenlabs_state_lock:
+            if _subscription_refresh_thread is not None and _subscription_refresh_thread.is_alive():
+                _subscription_refresh_pending = True
+                return
+            thread = threading.Thread(
+                target=_refresh,
+                name="elevenlabs-subscription-refresh",
+                daemon=True,
+            )
+            _subscription_refresh_thread = thread
+            thread.start()
 
     def estimate_credits(self, duration_seconds: float) -> int:
         per_minute = float(self._settings.elevenlabs_credits_per_minute)
@@ -1055,9 +1142,11 @@ class ElevenLabsTranscribeProvider:
             return None
 
         subscription: ElevenLabsSubscription | None = None
+        subscription_seq: int | None = None
 
         def read_limits() -> ElevenLabsCreditLimits:
-            nonlocal subscription
+            nonlocal subscription, subscription_seq
+            subscription_seq = _next_subscription_seq()
             subscription = self._read_subscription()
             return ElevenLabsCreditLimits(
                 period_start=subscription.period_start,
@@ -1083,7 +1172,7 @@ class ElevenLabsTranscribeProvider:
             # Observing low credits can send a Telegram alert. Release the ledger lock first.
             if subscription is not None:
                 try:
-                    self._observe(subscription)
+                    self._observe(subscription, seq=subscription_seq)
                 except Exception as exc:  # noqa: BLE001 — don't let alert I/O mask reserve result
                     log.warning(
                         "scribe.transcribe.elevenlabs_observe_failed",
@@ -1242,10 +1331,7 @@ class ElevenLabsTranscribeProvider:
         billed_seconds = sum(billed)
         self._settle(reservation, credits)
         metrics.elevenlabs_credits_used_total.inc(credits)
-        try:  # refresh the gauges / low-credit alert; never fail a finished job
-            self.fetch_subscription()
-        except TranscribeProviderError as exc:
-            log.info("scribe.transcribe.elevenlabs_subscription_refresh_failed", extra={"details": str(exc)})
+        self._schedule_subscription_refresh()
 
         if not texts:
             raise TranscribeProviderError(
