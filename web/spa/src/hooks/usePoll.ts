@@ -1,6 +1,6 @@
 import React from "react";
 
-import { type PollFn, createPollLoop } from "./pollLoop";
+import { createPollLoop, type PollFn } from "./pollLoop";
 
 type PollOptions = {
 	enabled?: boolean;

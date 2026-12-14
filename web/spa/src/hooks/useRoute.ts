@@ -1,13 +1,7 @@
 import React from "react";
 
 export type RoutePage =
-	| "library"
-	| "transcript"
-	| "queue"
-	| "job"
-	| "history"
-	| "ops"
-	| "settings";
+	"library" | "transcript" | "queue" | "job" | "history" | "ops" | "settings";
 
 export type Route = {
 	page: RoutePage;
@@ -28,8 +22,7 @@ const ROUTE_LABELS: Record<RoutePage, string> = {
 };
 
 type RouteAction =
-	| { type: "navigate"; route: Route }
-	| { type: "sync"; route: Route };
+	{ type: "navigate"; route: Route } | { type: "sync"; route: Route };
 
 const DEFAULT_ROUTE: Route = { page: "library", params: {} };
 

@@ -23,7 +23,7 @@
 //     recipe in styles.css; the markup stays a 1:1 port.
 
 import React from "react";
-import { ACTIVE_JOBS, STATS, fmtElapsed } from "../data.js";
+import { ACTIVE_JOBS, fmtElapsed, STATS } from "../data.js";
 import { IconPlus } from "../icons.jsx";
 
 /* Stage order — verbatim port of `stageMeta()` (Scribe iOS.html ~line
@@ -165,7 +165,9 @@ export function MobileQueueCard({ job, navigate }) {
 				<span style={{ flex: 1 }} />
 				<span className="j-src">{fmtElapsed(job.elapsed_s)}</span>
 			</div>
-			<div className="j-title bounded-title" title={job.title || undefined}>{job.title}</div>
+			<div className="j-title bounded-title" title={job.title || undefined}>
+				{job.title}
+			</div>
 			<div className="j-src">{job.url}</div>
 			<div className="j-bar">
 				<div style={{ width: `${Math.round(frac * 100)}%` }} />

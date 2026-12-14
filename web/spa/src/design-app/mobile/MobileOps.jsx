@@ -28,13 +28,12 @@
 //     compute prev-day delta from runtime state; that lands with the
 //     #279 follow-up data wiring).
 
-import React from "react";
 import {
+	countFailuresInLastDay,
+	fmtUsd,
 	RECENT_FAILURES,
 	SPEND_SERIES,
 	STATS,
-	countFailuresInLastDay,
-	fmtUsd,
 } from "../data.js";
 
 /* ── sparkPath (verbatim port of viewOps' helper) ───────────────────── */

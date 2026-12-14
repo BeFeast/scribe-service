@@ -107,12 +107,13 @@ export function TabBar({ active, onTabSelect, onCapture, badges }) {
 						type="button"
 						className={isActive ? "tab active" : "tab"}
 						aria-current={isActive ? "page" : undefined}
+						aria-label={badge ? `${tab.label}, ${badge.aria}` : undefined}
 						onClick={() => onTabSelect(tab.id)}
 					>
 						<tab.Icon size={25} />
 						<span className="tlabel">{tab.label}</span>
 						{badge ? (
-							<span className="tab-badge" aria-label={badge.aria}>
+							<span className="tab-badge" aria-hidden="true">
 								{badge.text}
 							</span>
 						) : null}

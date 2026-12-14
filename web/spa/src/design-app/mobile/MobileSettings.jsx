@@ -49,7 +49,7 @@
 
 import React from "react";
 import { useAuth } from "../../hooks/useAuth";
-import { STATS, fmtUsd } from "../data.js";
+import { fmtUsd, STATS } from "../data.js";
 import {
 	IconArrow,
 	IconCards,
@@ -134,7 +134,8 @@ function Toggle({ on, onClick, ariaLabel }) {
 
 function SegPicker({ value, options, onChange, ariaLabel }) {
 	return (
-		<div className="ms-seg" aria-label={ariaLabel}>
+		// biome-ignore lint/a11y/useSemanticElements: segmented control preserves .ms-seg div DOM shape without fieldset styling
+		<div className="ms-seg" role="group" aria-label={ariaLabel}>
 			{options.map((opt) => {
 				const active = opt.value === value;
 				return (

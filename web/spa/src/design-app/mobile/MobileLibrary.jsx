@@ -52,10 +52,10 @@
 import React from "react";
 import { createPortal } from "react-dom";
 import {
-	STATS,
-	TRANSCRIPTS,
 	fmtDuration,
 	fmtRelative,
+	STATS,
+	TRANSCRIPTS,
 	tagCounts,
 } from "../data.js";
 import { IconArrow, IconRSS, IconSearch } from "../icons.jsx";
@@ -173,9 +173,9 @@ export function Row({ transcript, onOpen }) {
 	const excerpt = firstSummaryLine(transcript);
 	const tags = (transcript.tags ?? []).slice(0, 3);
 	return (
+		// biome-ignore lint/a11y/useSemanticElements: <button> would be invalid here because the card body contains flow content (<h3>, <p>); keep div+role to match HTML semantics.
 		<div
 			className="tcard"
-			// biome-ignore lint/a11y/useSemanticElements: <button> would be invalid here because the card body contains flow content (<h3>, <p>); keep div+role to match HTML semantics.
 			role="button"
 			tabIndex={0}
 			onClick={() => onOpen(transcript.id)}

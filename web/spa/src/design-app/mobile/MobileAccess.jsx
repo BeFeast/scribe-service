@@ -21,9 +21,9 @@ import React from "react";
 import { useAuth } from "../../hooks/useAuth";
 import { IconCopy, IconExternal, IconPlus, IconRefresh } from "../icons.jsx";
 import {
-	OPTIONAL_CLERK_UNAVAILABLE,
 	canGenerateExtensionToken,
 	mintExtensionToken,
+	OPTIONAL_CLERK_UNAVAILABLE,
 	shouldOfferTrustedClerkSignIn,
 } from "../settings.jsx";
 

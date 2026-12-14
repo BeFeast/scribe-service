@@ -28,10 +28,10 @@ import { useAuth } from "../../hooks/useAuth";
 import {
 	CURRENT_TRANSCRIPT,
 	CURRENT_TRANSCRIPT_STATE,
-	TRANSCRIPTS,
 	fmtDuration,
 	fmtRelative,
 	fmtUsd,
+	TRANSCRIPTS,
 } from "../data.js";
 import { IconAlert, IconExternal, IconWave } from "../icons.jsx";
 import { summaryPresentation } from "../summaryState.js";
@@ -260,6 +260,7 @@ function ProseBody({ src }) {
 	return (
 		<div className="prose">
 			{blocks.map((block, idx) => (
+				// biome-ignore lint/suspicious/noArrayIndexKey: prose blocks are positional in source markdown; index is the stable identity
 				<ProseBlock key={`pb-${idx}-${block.kind}`} block={block} />
 			))}
 		</div>

@@ -1,5 +1,3 @@
-import React from "react";
-
 // Loaders: full-screen AuthGate + inline / block / skeleton building blocks.
 //
 // The gate mounts above the shell while bootstrap runs, while we're waiting
@@ -8,12 +6,7 @@ import React from "react";
 // the status line learns the order of operations.
 
 export type AuthGatePhase =
-	| "config"
-	| "clerk"
-	| "signin"
-	| "workspace"
-	| "error"
-	| "ready";
+	"config" | "clerk" | "signin" | "workspace" | "error" | "ready";
 
 const TITLE_BY_PHASE: Record<Exclude<AuthGatePhase, "ready">, string> = {
 	config: "Connecting to Scribe",
@@ -76,7 +69,6 @@ export function AuthGate({
 	};
 
 	return (
-		// biome-ignore lint/a11y/useSemanticElements: output is form-associated and can reset interactive auth controls.
 		<div role="status" className="auth-gate" aria-live="polite">
 			<div className="auth-gate-inner">
 				<div className="auth-gate-card">
@@ -226,7 +218,6 @@ type LoaderProps = { label?: string; sub?: string };
 
 export function Loader({ label, sub }: LoaderProps) {
 	return (
-		// biome-ignore lint/a11y/useSemanticElements: output is form-associated and can reset loader content in parent forms.
 		<div role="status" className="loader-block" aria-live="polite">
 			<span className="spinner" aria-hidden="true" />
 			<span>{label ?? "Loading…"}</span>
@@ -237,7 +228,6 @@ export function Loader({ label, sub }: LoaderProps) {
 
 export function LoaderInline({ label }: { label?: string }) {
 	return (
-		// biome-ignore lint/a11y/useSemanticElements: output is form-associated and can reset loader content in parent forms.
 		<div role="status" className="loader" aria-live="polite">
 			<span className="spinner" aria-hidden="true" />
 			<span>{label ?? "Loading…"}</span>

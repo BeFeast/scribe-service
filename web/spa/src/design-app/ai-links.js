@@ -61,7 +61,7 @@ export function aiLinkRequestBody(key, now = new Date()) {
 export function activeAiLinks(links, now = new Date()) {
 	if (!Array.isArray(links)) return [];
 	return links.filter((link) => {
-		if (!link || link.target_kind !== "ai_transcript") return false;
+		if (link?.target_kind !== "ai_transcript") return false;
 		if (link.revoked_at) return false;
 		if (!link.expires_at) return true;
 		const expires = new Date(link.expires_at);

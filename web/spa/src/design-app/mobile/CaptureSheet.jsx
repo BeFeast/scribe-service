@@ -206,15 +206,11 @@ export function CaptureSheet({ open, onClose, auth, navigateDesign }) {
 			{open ? (
 				<div
 					className={shown ? "sheet-layer open shown" : "sheet-layer open"}
-					// biome-ignore lint/a11y/useSemanticElements: the <dialog>
-					// element does not honor the .sheet-layer / .sheet
-					// transform-on-`.shown` slide-in recipe shipped in Wave 0;
-					// the design-source DOM shape (div + role=dialog) must be
-					// preserved so the bottom-sheet animation works.
 					role="dialog"
 					aria-modal="true"
 					aria-label="New transcript"
 				>
+					{/* biome-ignore lint/a11y/useSemanticElements: backdrop scrim preserves .sheet-bg div DOM shape */}
 					<div
 						className="sheet-bg"
 						onClick={close}

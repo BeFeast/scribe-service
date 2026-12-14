@@ -46,7 +46,7 @@ const STAGE_ORDER = [
 
 export function MobileJobDetail({
 	id,
-	navigate,
+	navigate: _navigate,
 	log: _log,
 	onRefresh: _onRefresh,
 	onCancelJob,

@@ -1,21 +1,22 @@
 {
-	"$schema": "https://biomejs.dev/schemas/1.9.4/schema.json",
+	"$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
 	"files": {
-		"ignore": [
-			"dist",
-			"node_modules",
-			"src/design-source",
-			"src/design-app/api.jsx",
-			"src/design-app/command-palette.jsx",
-			"src/design-app/history.jsx",
-			"src/design-app/icons.jsx",
-			"src/design-app/job-pages.jsx",
-			"src/design-app/library.jsx",
-			"src/design-app/ops.jsx",
-			"src/design-app/settings.jsx",
-			"src/design-app/shell.jsx",
-			"src/design-app/transcript-detail.jsx",
-			"src/styles.css"
+		"includes": [
+			"**",
+			"!**/dist",
+			"!**/node_modules",
+			"!**/src/design-source",
+			"!**/src/design-app/api.jsx",
+			"!**/src/design-app/command-palette.jsx",
+			"!**/src/design-app/history.jsx",
+			"!**/src/design-app/icons.jsx",
+			"!**/src/design-app/job-pages.jsx",
+			"!**/src/design-app/library.jsx",
+			"!**/src/design-app/ops.jsx",
+			"!**/src/design-app/settings.jsx",
+			"!**/src/design-app/shell.jsx",
+			"!**/src/design-app/transcript-detail.jsx",
+			"!**/src/styles.css"
 		]
 	},
 	"formatter": {
@@ -23,13 +24,11 @@
 		"indentStyle": "tab",
 		"lineWidth": 80
 	},
-	"organizeImports": {
-		"enabled": true
-	},
+	"assist": { "actions": { "source": { "organizeImports": "on" } } },
 	"linter": {
 		"enabled": true,
 		"rules": {
-			"recommended": true
+			"preset": "recommended"
 		}
 	}
 }

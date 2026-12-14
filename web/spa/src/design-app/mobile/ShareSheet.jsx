@@ -143,7 +143,6 @@ export function ShareSheet({ transcript, onClose }) {
 	return (
 		<div
 			className={`sheet-layer open${shown ? " shown" : ""}`}
-			// biome-ignore lint/a11y/useSemanticElements: bottom-sheet primitive uses CSS .sheet-layer recipe with manual open/dismiss; native <dialog> implies showModal() lifecycle which differs
 			role="dialog"
 			aria-modal="true"
 			aria-label="Share transcript"
@@ -251,12 +250,7 @@ export function ShareSheet({ transcript, onClose }) {
 				</div>
 			</div>
 			{toast ? (
-				<div
-					className="toast show"
-					// biome-ignore lint/a11y/useSemanticElements: native <output> doesnt fit the .toast fixed/positioned recipe
-					role="status"
-					aria-live="polite"
-				>
+				<div className="toast show" role="status" aria-live="polite">
 					<span className="t-ic">
 						<IconCheck size={15} />
 					</span>

@@ -178,6 +178,6 @@ export function selectElementText(
  * the next click asks for the same thing (same expiry / visibility), so a
  * retry never creates a second link. */
 export function reusablePendingLink(pending, key) {
-	if (!pending || !pending.url) return null;
+	if (!pending?.url) return null;
 	return pending.key === key ? pending.url : null;
 }
