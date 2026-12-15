@@ -999,3 +999,155 @@ def test_download_audio_fetches_vimeo_page_through_player_url(tmp_path, monkeypa
 
     assert [args[-1] for args in seen] == ["https://player.vimeo.com/video/76979871"]
     assert result.video_id == "vimeo:76979871"
+
+
+# --- #527: transient retry telemetry -------------------------------------------------
+
+from prometheus_client import REGISTRY  # noqa: E402
+
+from scribe.obs import metrics as scribe_metrics  # noqa: E402
+
+
+def _retry_sample(reason: str) -> float:
+    return REGISTRY.get_sample_value(
+        "scribe_download_transient_retries_total", {"reason": reason}
+    ) or 0.0
+
+
+def _run_sample(reason: str, outcome: str) -> float:
+    return REGISTRY.get_sample_value(
+        "scribe_download_transient_runs_total", {"reason": reason, "outcome": outcome}
+    ) or 0.0
+
+
+def _scripted_run(monkeypatch, stderrs: list[str | None]) -> dict:
+    """Fake yt-dlp: each entry is a failing stderr, ``None`` means success.
+    No subprocess, no network, no real sleep."""
+    calls = {"n": 0}
+
+    def fake_run(args, capture_output, text):
+        step = stderrs[min(calls["n"], len(stderrs) - 1)]
+        calls["n"] += 1
+        if step is None:
+            return subprocess.CompletedProcess(args, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr=step)
+
+    monkeypatch.setattr(downloader.subprocess, "run", fake_run)
+    monkeypatch.setattr(downloader.time, "sleep", lambda d: None)
+    monkeypatch.setattr(downloader.random, "uniform", lambda a, b: 0.0)
+    return calls
+
+
+_BOTWALL = "Sign in to confirm you're not a bot"
+_MEDIA_403 = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+
+
+def test_transient_retry_metrics_registered_with_zero_series() -> None:
+    """Both reasons and outcomes are exported before any retry, so a read-only
+    /metrics check can tell "no retries" from "metric missing"."""
+    body = scribe_metrics.export()[0].decode()
+    for reason in (REASON_BOTWALL_TRANSIENT, REASON_MEDIA_403_TRANSIENT):
+        assert f'scribe_download_transient_retries_total{{reason="{reason}"}}' in body
+        for outcome in ("recovered", "failed"):
+            assert (
+                f'scribe_download_transient_runs_total{{outcome="{outcome}",reason="{reason}"}}'
+                in body
+            )
+
+
+def test_transient_retry_metrics_count_recovered_botwall_run(monkeypatch) -> None:
+    calls = _scripted_run(monkeypatch, [_BOTWALL, _BOTWALL, None])
+    retries0 = _retry_sample(REASON_BOTWALL_TRANSIENT)
+    rec0 = _run_sample(REASON_BOTWALL_TRANSIENT, "recovered")
+    fail0 = _run_sample(REASON_BOTWALL_TRANSIENT, "failed")
+
+    assert downloader._run_ytdlp(["yt-dlp", "x"]).returncode == 0
+
+    assert calls["n"] == 3
+    assert _retry_sample(REASON_BOTWALL_TRANSIENT) - retries0 == 2
+    assert _run_sample(REASON_BOTWALL_TRANSIENT, "recovered") - rec0 == 1
+    assert _run_sample(REASON_BOTWALL_TRANSIENT, "failed") - fail0 == 0
+
+
+def test_transient_retry_metrics_count_recovered_media_403_run(monkeypatch) -> None:
+    _scripted_run(monkeypatch, [_MEDIA_403, None])
+    retries0 = _retry_sample(REASON_MEDIA_403_TRANSIENT)
+    rec0 = _run_sample(REASON_MEDIA_403_TRANSIENT, "recovered")
+
+    assert downloader._run_ytdlp(["yt-dlp", "x"]).returncode == 0
+
+    assert _retry_sample(REASON_MEDIA_403_TRANSIENT) - retries0 == 1
+    assert _run_sample(REASON_MEDIA_403_TRANSIENT, "recovered") - rec0 == 1
+
+
+def test_transient_retry_metrics_count_exhausted_run_as_failed(monkeypatch) -> None:
+    calls = _scripted_run(monkeypatch, [_BOTWALL])
+    retries0 = _retry_sample(REASON_BOTWALL_TRANSIENT)
+    fail0 = _run_sample(REASON_BOTWALL_TRANSIENT, "failed")
+    rec0 = _run_sample(REASON_BOTWALL_TRANSIENT, "recovered")
+
+    with pytest.raises(DownloadError) as exc_info:
+        downloader._run_ytdlp(["yt-dlp", "x"])
+
+    assert exc_info.value.reason == REASON_BOTWALL_TRANSIENT
+    assert calls["n"] == downloader.MAX_TRIES
+    assert _retry_sample(REASON_BOTWALL_TRANSIENT) - retries0 == downloader.MAX_TRIES - 1
+    assert _run_sample(REASON_BOTWALL_TRANSIENT, "failed") - fail0 == 1
+    assert _run_sample(REASON_BOTWALL_TRANSIENT, "recovered") - rec0 == 0
+
+
+def test_transient_retry_metrics_untouched_without_retry(monkeypatch) -> None:
+    """First-try success, a non-transient failure and transient_retries=False
+    leave every transient series unchanged."""
+    keys = [
+        (r, o)
+        for r in (REASON_BOTWALL_TRANSIENT, REASON_MEDIA_403_TRANSIENT)
+        for o in ("recovered", "failed")
+    ]
+    before = {k: _run_sample(*k) for k in keys}
+    before_retries = {r: _retry_sample(r) for r, _ in keys}
+
+    _scripted_run(monkeypatch, [None])
+    downloader._run_ytdlp(["yt-dlp", "x"])
+    _scripted_run(monkeypatch, ["Private video"])
+    with pytest.raises(DownloadError):
+        downloader._run_ytdlp(["yt-dlp", "x"])
+    _scripted_run(monkeypatch, [_BOTWALL])
+    with pytest.raises(DownloadError):
+        downloader._run_ytdlp(["yt-dlp", "x"], transient_retries=False)
+
+    assert {k: _run_sample(*k) for k in keys} == before
+    assert {r: _retry_sample(r) for r, _ in keys} == before_retries
+
+
+def test_metrics_endpoint_exposes_transient_retry_counters(monkeypatch) -> None:
+    """The real /metrics route (same process registry as the worker threads)
+    serves the counters after a recovered run."""
+    from fastapi.testclient import TestClient
+
+    from scribe.api import routes as routes_module
+    from scribe.main import app
+
+    _scripted_run(monkeypatch, [_MEDIA_403, None])
+    downloader._run_ytdlp(["yt-dlp", "x"])
+    expected = _run_sample(REASON_MEDIA_403_TRANSIENT, "recovered")
+    assert expected >= 1
+
+    class _StubSession:
+        def scalar(self, *_a, **_k):
+            return 0
+
+    monkeypatch.setattr(routes_module, "_recent_vast_spend_usd", lambda session, hours=24: 0.0)
+    app.dependency_overrides[routes_module.get_session] = lambda: _StubSession()
+    try:
+        resp = TestClient(app, client=("127.0.0.1", 50000)).get("/metrics")
+    finally:
+        app.dependency_overrides.pop(routes_module.get_session, None)
+
+    assert resp.status_code == 200
+    line = (
+        'scribe_download_transient_runs_total{outcome="recovered",'
+        f'reason="{REASON_MEDIA_403_TRANSIENT}"}} {expected}'
+    )
+    assert line in resp.text
+    assert 'scribe_download_transient_retries_total{reason="media_403_transient"}' in resp.text

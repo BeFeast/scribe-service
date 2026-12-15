@@ -239,6 +239,35 @@ download_canary_runs_total = Counter(
     labelnames=("outcome",),
 )
 
+# Transient yt-dlp retries (#527). The downloader retries a bot-wall signature
+# or a media-URL 403 with backoff; a run that recovers never reaches
+# jobs.error, so these counters are the only record of it. Labels are the fixed
+# reason taxonomy (botwall_transient / media_403_transient) and the outcome of
+# the whole retried run (recovered / failed): no URL, job or host labels.
+# Counting boundaries (see _run_ytdlp):
+# - a retry is counted when its backoff sleep starts, after the deadline check;
+#   the next attempt can still be cut by download_timeout if the sleep overruns
+#   the deadline, which then shows up as outcome="failed";
+# - "recovered" means the yt-dlp subprocess exited 0 after retrying. The caller
+#   validates metadata, live status, size and the output file afterwards; a
+#   failure there is a job error, not a "failed" retried run.
+download_transient_retries_total = Counter(
+    "scribe_download_transient_retries_total",
+    "yt-dlp backoff retries started after a transient failure, labelled by reason.",
+    labelnames=("reason",),
+)
+download_transient_runs_total = Counter(
+    "scribe_download_transient_runs_total",
+    "yt-dlp subprocess runs that retried at least once, labelled by the first "
+    "retried reason and outcome (recovered = yt-dlp exited 0, before download "
+    "validation; failed = the run raised).",
+    labelnames=("reason", "outcome"),
+)
+for _reason in ("botwall_transient", "media_403_transient"):
+    download_transient_retries_total.labels(reason=_reason)
+    for _outcome in ("recovered", "failed"):
+        download_transient_runs_total.labels(reason=_reason, outcome=_outcome)
+
 
 # Outcome of the overall fallback chain run.
 # outcome labels: success_first, success_after_fallback, all_failed.

@@ -11,6 +11,15 @@ Signal:
 - **Prometheus**: `scribe_download_canary_status == 0`, or
   `scribe_download_canary_last_success_timestamp_seconds` older than expected.
 - **Counter**: `scribe_download_canary_runs_total{outcome="fail"}` ticking.
+- **Early warning** (job downloads and the scheduled in-process canary):
+  `scribe_download_transient_retries_total{reason}` counts backoff retries
+  started on `botwall_transient` / `media_403_transient`;
+  `scribe_download_transient_runs_total{reason,outcome}` counts yt-dlp runs
+  that retried and then `recovered` (yt-dlp exited 0; the download can still
+  fail validation afterwards, see `jobs.error`) or `failed`. A rising
+  `recovered` rate means YouTube is pushing back before any job fails.
+  Counters reset on restart. A manual canary run (`docker exec … python`, see
+  Triage) is a separate process: its retries never reach the app `/metrics`.
 
 Pin lives in [`pyproject.toml`](../../pyproject.toml) (`yt-dlp==<version>`).
 There is intentionally no upper bound and no float — bumping it is a single,
@@ -30,6 +39,10 @@ deliberate edit in this file and `uv.lock`.
    docker exec -it scribe uv run python -c \
      "from scribe.worker.download_canary import run_download_canary; print(run_download_canary())"
    ```
+
+   This runs in a new process: its counters and gauges stay there and never
+   reach the app `/metrics`, but a red result still sends the real Telegram
+   `canary RED` alert.
 
 3. Classify:
    - **yt-dlp version regression** (a recent bump broke against YouTube).

@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from scribe.config import settings
+from scribe.obs import metrics
 from scribe.pipeline.non_media import non_media_reason
 from scribe.pipeline.titles import normalize_title
 
@@ -489,33 +490,49 @@ def _run_ytdlp(
     """
     last: subprocess.CompletedProcess | None = None
     total_slept = 0.0
-    for attempt in range(1, MAX_TRIES + 1):
-        last = _invoke_ytdlp(args, deadline)
-        if last.returncode == 0:
-            return last
-        stderr = last.stderr or ""
-        reason = classify_ytdlp_failure(stderr)
-        meta_info, _ = _parse_single_pass_stdout(last.stdout or "")
-        if (
-            meta_info is not None
-            and meta_info.get("live_status") == "post_live"
-            and reason in _TRANSIENT_RETRY_REASONS
-        ):
-            raise DownloadError(_POST_LIVE_MESSAGE, reason=REASON_POST_LIVE_PROCESSING)
-        if not transient_retries or reason not in _TRANSIENT_RETRY_REASONS or attempt >= MAX_TRIES:
-            break
-        delay = _backoff_delay(attempt)
-        if total_slept + delay > MAX_TOTAL_BACKOFF_SECONDS:
-            break
-        # Don't sleep past the wall-clock deadline; a timeout must fire even
-        # mid-backoff. If the next attempt could not start before the deadline,
-        # stop retrying and let the loop below raise the typed reason (or, when
-        # the deadline already elapsed, the next _invoke_ytdlp raises
-        # download_timeout).
-        if deadline is not None and time.monotonic() + delay >= deadline:
-            break
-        time.sleep(delay)
-        total_slept += delay
+    # #527: a retried run that recovers leaves no trace in jobs.error, so count
+    # retries per reason and the outcome of each retried run.
+    retried_reason: str | None = None
+    recovered = False
+    try:
+        for attempt in range(1, MAX_TRIES + 1):
+            last = _invoke_ytdlp(args, deadline)
+            if last.returncode == 0:
+                recovered = True
+                return last
+            stderr = last.stderr or ""
+            reason = classify_ytdlp_failure(stderr)
+            meta_info, _ = _parse_single_pass_stdout(last.stdout or "")
+            if (
+                meta_info is not None
+                and meta_info.get("live_status") == "post_live"
+                and reason in _TRANSIENT_RETRY_REASONS
+            ):
+                raise DownloadError(_POST_LIVE_MESSAGE, reason=REASON_POST_LIVE_PROCESSING)
+            if not transient_retries or reason not in _TRANSIENT_RETRY_REASONS or attempt >= MAX_TRIES:
+                break
+            delay = _backoff_delay(attempt)
+            if total_slept + delay > MAX_TOTAL_BACKOFF_SECONDS:
+                break
+            # Don't sleep past the wall-clock deadline; a timeout must fire even
+            # mid-backoff. If the next attempt could not start before the deadline,
+            # stop retrying and let the loop below raise the typed reason (or, when
+            # the deadline already elapsed, the next _invoke_ytdlp raises
+            # download_timeout).
+            if deadline is not None and time.monotonic() + delay >= deadline:
+                break
+            if retried_reason is None:
+                retried_reason = reason
+            # Counted when the backoff starts; see the counter's comment in
+            # obs/metrics.py for the exact boundaries.
+            metrics.download_transient_retries_total.labels(reason=reason).inc()
+            time.sleep(delay)
+            total_slept += delay
+    finally:
+        if retried_reason is not None:
+            metrics.download_transient_runs_total.labels(
+                reason=retried_reason, outcome="recovered" if recovered else "failed"
+            ).inc()
     assert last is not None
     detail = (last.stderr or last.stdout or "")[-2000:]
     reason = classify_ytdlp_failure(last.stderr or "")
