@@ -25,7 +25,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import or_, select
+from sqlalchemy import any_, or_, select
 from sqlalchemy.orm import Session
 
 from scribe.api.auth import Actor, default_owner
@@ -107,7 +107,7 @@ def _build_filter(stmt, *, q: str | None, tag: str | None):
         ))
     if tag:
         # Postgres-specific: `value = ANY(array_col)`. tags column is TEXT[].
-        stmt = stmt.where(Transcript.tags.any(tag.strip()))
+        stmt = stmt.where(tag.strip() == any_(Transcript.tags))
     # Always hide partials from the home/RSS view; the include_partial JSON
     # query param is the API-side opt-in for ops.
     stmt = stmt.where(Transcript.summary_md.is_not(None))

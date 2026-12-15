@@ -25,7 +25,7 @@ import markdown as md
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import any_, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from scribe.api import ai_share, cookie_jar
@@ -1460,7 +1460,7 @@ def api_library(
             Transcript.summary_md.ilike(like),
         ))
     if tag and tag.strip():
-        stmt = stmt.where(Transcript.tags.any(tag.strip()))
+        stmt = stmt.where(tag.strip() == any_(Transcript.tags))
 
     total = session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     rows = session.scalars(stmt.order_by(Transcript.id.desc()).limit(limit).offset(offset)).all()
