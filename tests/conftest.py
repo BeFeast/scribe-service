@@ -8,6 +8,7 @@ URL to a postgres service container.
 from __future__ import annotations
 
 import os
+import urllib.error
 
 import pytest
 
@@ -32,6 +33,30 @@ def auth_policy_defaults(monkeypatch):
         bust_machine_bearer_cache()
     except Exception:
         pass
+
+
+@pytest.fixture(autouse=True)
+def close_http_errors(monkeypatch):
+    """Close every `urllib.error.HTTPError` a test creates.
+
+    An HTTPError wraps a file object (an empty BytesIO when `fp` is None), and
+    since Python 3.12 dropping it unclosed emits `ResourceWarning: Implicitly
+    cleaning up <HTTPError ...>` under `-W default`. Tests build these errors
+    and raise them into code that only reads `code`/body, so the test side owns
+    closing them. Holding a reference until teardown also keeps the warning from
+    firing mid-test and being attributed to an unrelated test.
+    """
+    created: list[urllib.error.HTTPError] = []
+    original_init = urllib.error.HTTPError.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(urllib.error.HTTPError, "__init__", tracking_init)
+    yield
+    for err in created:
+        err.close()
 
 
 @pytest.fixture(scope="session")
