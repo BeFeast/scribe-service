@@ -350,7 +350,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 	const navigationStartedRef = React.useRef(false);
 	const clerkLoadedRef = React.useRef(false);
 	const clerkInitPromiseRef = React.useRef<Promise<void> | null>(null);
-	const clerkUnsubscribeRef = React.useRef<(() => void) | undefined>();
+	const clerkUnsubscribeRef = React.useRef<(() => void) | undefined>(undefined);
 	const syncSignedIn = React.useCallback(() => {
 		setSignedIn(Boolean(window.Clerk?.session));
 		setUnauthorized(false);
