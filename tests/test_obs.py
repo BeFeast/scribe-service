@@ -170,3 +170,79 @@ def test_job_log_buffer_handler_captures_worker_job_lines():
     assert lines[0]["msg"] == "hello job"
     assert lines[0]["stage"] == "whisper"
     job_log_buffer.clear()
+
+
+def _hist_sample(name: str, suffix: str, **labels: str) -> float:
+    from prometheus_client import REGISTRY
+
+    return REGISTRY.get_sample_value(f"{name}{suffix}", labels) or 0.0
+
+
+def test_stage_duration_buckets_resolve_10_to_120s():
+    """#527: 85 s and 103 s jobs must land in different buckets, and every step
+    between 10 and 120 s is at most 15 s wide."""
+    buckets = metrics.STAGE_DURATION_BUCKETS
+    assert list(buckets) == sorted(buckets)
+    in_range = [b for b in buckets if 10 <= b <= 120]
+    assert in_range[0] == 10 and in_range[-1] == 120
+    assert max(b - a for a, b in zip(in_range, in_range[1:], strict=False)) <= 15
+    assert any(85 < b <= 103 for b in buckets)
+    # Upper tail kept for long Vast runs.
+    for b in (300, 600, 1800, 3600):
+        assert b in buckets
+
+    metrics.stage_duration_seconds.labels(stage="summary").observe(37.0)
+    text = metrics.export()[0].decode()
+    assert 'scribe_stage_duration_seconds_bucket{le="40.0",stage="summary"}' in text
+    assert 'scribe_stage_duration_seconds_bucket{le="105.0",stage="summary"}' in text
+
+
+def test_time_transcribe_provider_phase_observes_on_success_and_error():
+    name = "scribe_transcribe_provider_phase_seconds"
+    labels = {"provider": "unit-test", "phase": "request"}
+    before = _hist_sample(name, "_count", **labels)
+    with metrics.time_transcribe_provider_phase("unit-test", "request"):
+        pass
+    try:
+        with metrics.time_transcribe_provider_phase("unit-test", "request"):
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert _hist_sample(name, "_count", **labels) == before + 2
+
+
+def test_time_transcribe_provider_phase_rejects_unknown_phase():
+    import pytest
+
+    with pytest.raises(ValueError):
+        with metrics.time_transcribe_provider_phase("unit-test", "upload"):
+            pass
+
+
+def test_metrics_route_exposes_provider_phase_histogram(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from scribe.api import routes as routes_module
+    from scribe.main import app
+
+    with metrics.time_transcribe_provider_phase("elevenlabs", "reserve"):
+        pass
+
+    class _StubSession:
+        def scalar(self, *_a, **_k):
+            return 0
+
+    monkeypatch.setattr(routes_module, "_recent_vast_spend_usd", lambda session, hours=24: 0.0)
+    app.dependency_overrides[routes_module.get_session] = lambda: _StubSession()
+    try:
+        resp = TestClient(app, client=("127.0.0.1", 50000)).get("/metrics")
+    finally:
+        app.dependency_overrides.pop(routes_module.get_session, None)
+
+    assert resp.status_code == 200
+    assert "# TYPE scribe_transcribe_provider_phase_seconds histogram" in resp.text
+    assert (
+        'scribe_transcribe_provider_phase_seconds_count{phase="reserve",provider="elevenlabs"}'
+        in resp.text
+    )
+    assert "# TYPE scribe_stage_duration_seconds histogram" in resp.text

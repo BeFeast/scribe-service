@@ -7,6 +7,10 @@ Naming follows Prometheus conventions: `scribe_*`, snake_case, units as suffix.
 """
 from __future__ import annotations
 
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, generate_latest
 
 # Job lifecycle counters.
@@ -37,14 +41,47 @@ media_archive_total = Counter(
 )
 
 # Stage timing. Buckets tuned for the observed distribution: download/ffmpeg
-# are seconds, whisper is minutes (cold-start + transcription), summary is
-# tens of seconds to a couple of minutes.
+# are seconds, whisper is minutes on Vast but 10-30 s on hosted providers,
+# summary is tens of seconds to a couple of minutes. The 10-120 s range has
+# 5-15 s steps so histogram_quantile can tell an ~85 s job from a ~105 s one
+# (#527); the upper buckets keep the long Vast tail.
+STAGE_DURATION_BUCKETS = (
+    1, 5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90, 105, 120,
+    180, 300, 600, 1200, 1800, 3600,
+)
 stage_duration_seconds = Histogram(
     "scribe_stage_duration_seconds",
     "End-to-end wall time per pipeline stage.",
     labelnames=("stage",),
-    buckets=(1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600),
+    buckets=STAGE_DURATION_BUCKETS,
 )
+
+# Hosted transcription provider phases (#527): `reserve` is the pre-upload
+# credit check (ElevenLabs GET /v1/user/subscription + budget reservation),
+# `request` is one upload+ASR HTTP call (per slice when audio is split).
+# Observed on success and failure alike; outcome lives in
+# scribe_transcribe_provider_calls_total.
+TRANSCRIBE_PROVIDER_PHASES = ("reserve", "request")
+transcribe_provider_phase_seconds = Histogram(
+    "scribe_transcribe_provider_phase_seconds",
+    "Wall time of hosted transcription provider phases (reserve/request).",
+    labelnames=("provider", "phase"),
+    buckets=(0.25, 0.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 25, 30, 40, 50, 60, 90, 120, 300, 600),
+)
+
+
+@contextmanager
+def time_transcribe_provider_phase(provider: str, phase: str) -> Iterator[None]:
+    """Observe the wrapped block into scribe_transcribe_provider_phase_seconds."""
+    if phase not in TRANSCRIBE_PROVIDER_PHASES:
+        raise ValueError(f"unknown transcribe provider phase: {phase!r}")
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        transcribe_provider_phase_seconds.labels(provider=provider, phase=phase).observe(
+            time.monotonic() - started
+        )
 
 # Cumulative Vast spend (USD). Incremented per successful whisper run with
 # the cost returned by whisper_client.TranscribeResult.vast_cost.

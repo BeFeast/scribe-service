@@ -651,6 +651,34 @@ def test_groq_joins_slices_in_order(monkeypatch, tmp_path) -> None:
     assert seen["bitrate"] == 32
 
 
+def test_groq_request_phase_observed_per_slice(monkeypatch, tmp_path) -> None:
+    """#527: each hosted upload+ASR call lands in the phase histogram."""
+    from prometheus_client import REGISTRY
+
+    from scribe.pipeline import ffmpeg as ff
+
+    wav = tmp_path / "input-16k.wav"
+    wav.write_bytes(b"x")
+    chunks = []
+    for i in range(2):
+        p = tmp_path / f"upload-{i:03d}.ogg"
+        p.write_bytes(b"ogg")
+        chunks.append(ff.UploadChunk(path=p, content_type="audio/ogg", offset_seconds=i * 600.0))
+    monkeypatch.setattr(
+        transcribe_providers.ffmpeg, "prepare_upload_chunks", lambda *_a, **_k: chunks
+    )
+    monkeypatch.setattr(
+        transcribe_providers.httpx, "post",
+        lambda *_a, **_k: _FakeResp(200, payload={"text": "hi", "language": "en", "duration": 600.0}),
+    )
+    labels = {"provider": "groq", "phase": "request"}
+    name = "scribe_transcribe_provider_phase_seconds_count"
+    before = REGISTRY.get_sample_value(name, labels) or 0.0
+    GroqTranscribeProvider(_groq_settings()).transcribe(_req(tmp_path))
+    assert REGISTRY.get_sample_value(name, labels) == before + 2
+    assert REGISTRY.get_sample_value(name, {"provider": "groq", "phase": "reserve"}) is None
+
+
 def test_groq_slice_429_is_usage_limit(monkeypatch, tmp_path) -> None:
     wav = tmp_path / "input-16k.wav"
     wav.write_bytes(b"x")

@@ -728,7 +728,8 @@ class _HostedWhisperProvider:
         total_duration = 0.0
         have_duration = True
         for chunk in chunks:
-            payload = self._post(cfg, chunk, request.language)
+            with metrics.time_transcribe_provider_phase(self.name, "request"):
+                payload = self._post(cfg, chunk, request.language)
             text = str(payload.get("text") or "").strip()
             if text:
                 texts.append(text)
@@ -1282,7 +1283,8 @@ class ElevenLabsTranscribeProvider:
         # Each request is rounded up on its own; one spare credit per request
         # absorbs a billed length slightly over the slice length.
         estimate = sum(self.estimate_credits(secs) + 1 for secs in chunk_seconds)
-        reservation = self._reserve(estimate)
+        with metrics.time_transcribe_provider_phase(self.name, "reserve"):
+            reservation = self._reserve(estimate)
 
         texts: list[str] = []
         segments: list[dict] = []
@@ -1293,7 +1295,8 @@ class ElevenLabsTranscribeProvider:
             timeout = max(float(s.elevenlabs_timeout_secs), 0.5 * duration_hint)
             for index, chunk in enumerate(chunks):
                 try:
-                    payload = self._post(chunk, request.language, timeout)
+                    with metrics.time_transcribe_provider_phase(self.name, "request"):
+                        payload = self._post(chunk, request.language, timeout)
                 except TranscribeProviderError as exc:
                     # A lost or unreadable answer may still have been billed:
                     # keep the slice in the ledger. Only an HTTP error status

@@ -989,3 +989,43 @@ def test_subscription_observe_ignores_stale_out_of_order_response(monkeypatch) -
     transcribe_providers._wait_for_subscription_refresh()
     assert metrics.elevenlabs_credits_remaining._value.get() == 121_000 - 25_000
     assert transcribe_providers.last_elevenlabs_subscription().used == 25_000
+
+
+def _phase(phase: str, suffix: str = "_count") -> float:
+    from prometheus_client import REGISTRY
+
+    return REGISTRY.get_sample_value(
+        f"scribe_transcribe_provider_phase_seconds{suffix}",
+        {"provider": "elevenlabs", "phase": phase},
+    ) or 0.0
+
+
+def test_reserve_and_request_phases_are_timed_separately(monkeypatch, tmp_path) -> None:
+    """#527: /metrics splits the subscription read + reservation from upload+ASR."""
+    def fake_get(url, **kwargs):
+        time.sleep(0.02)
+        return _Resp(200, _sub())
+
+    def fake_post(url, **kwargs):
+        time.sleep(0.06)
+        return _Resp(200, _stt_payload())
+
+    monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
+    monkeypatch.setattr(transcribe_providers.httpx, "post", fake_post)
+    before = {p: (_phase(p), _phase(p, "_sum")) for p in ("reserve", "request")}
+
+    ElevenLabsTranscribeProvider(_settings(), budget=_Budget()).transcribe(_request(tmp_path))
+    transcribe_providers._wait_for_subscription_refresh()
+
+    assert _phase("reserve") == before["reserve"][0] + 1
+    assert _phase("request") == before["request"][0] + 1
+    assert _phase("request", "_sum") - before["request"][1] >= 0.05
+    assert _phase("reserve", "_sum") - before["reserve"][1] >= 0.015
+
+
+def test_request_phase_observed_when_upload_fails(monkeypatch, tmp_path) -> None:
+    _install(monkeypatch, stt=_Resp(503, text="down"))
+    before = _phase("request")
+    with pytest.raises(TranscribeProviderUnavailableError):
+        ElevenLabsTranscribeProvider(_settings(), budget=_Budget()).transcribe(_request(tmp_path))
+    assert _phase("request") == before + 1
