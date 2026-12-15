@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -42,6 +43,8 @@ from scribe.config import settings
 from scribe.obs import metrics
 from scribe.pipeline.non_media import non_media_reason
 from scribe.pipeline.titles import normalize_title
+
+log = logging.getLogger("scribe.downloader")
 
 # Player-client selection is deliberately left to yt-dlp's defaults. The
 # June-2026 pinned list (mweb,web_safari,android_vr,web_embedded) combined
@@ -494,8 +497,17 @@ def _run_ytdlp(
     # retries per reason and the outcome of each retried run.
     retried_reason: str | None = None
     recovered = False
+    attempts = 0
+    # Logged with each retry and the run outcome so a recovered run can be
+    # tied to its job (the worker logs the same URL on claim) and its cost
+    # read from the log: counters alone say neither (#527).
+    url = args[-1] if args else None
+    started = time.monotonic()
+    last_attempt_started = started
     try:
         for attempt in range(1, MAX_TRIES + 1):
+            attempts = attempt
+            last_attempt_started = time.monotonic()
             last = _invoke_ytdlp(args, deadline)
             if last.returncode == 0:
                 recovered = True
@@ -526,13 +538,39 @@ def _run_ytdlp(
             # Counted when the backoff starts; see the counter's comment in
             # obs/metrics.py for the exact boundaries.
             metrics.download_transient_retries_total.labels(reason=reason).inc()
+            log.warning(
+                "download transient retry",
+                extra={
+                    "url": url,
+                    "reason": reason,
+                    "attempt": attempt,
+                    "attempt_seconds": round(time.monotonic() - last_attempt_started, 2),
+                    "backoff_seconds": round(delay, 2),
+                },
+            )
             time.sleep(delay)
             total_slept += delay
     finally:
         if retried_reason is not None:
+            outcome = "recovered" if recovered else "failed"
             metrics.download_transient_runs_total.labels(
-                reason=retried_reason, outcome="recovered" if recovered else "failed"
+                reason=retried_reason, outcome=outcome
             ).inc()
+            # added_seconds: failed attempts plus backoff, i.e. what the
+            # retries cost before the last attempt started.
+            log.log(
+                logging.INFO if recovered else logging.WARNING,
+                "download transient run",
+                extra={
+                    "url": url,
+                    "reason": retried_reason,
+                    "outcome": outcome,
+                    "attempts": attempts,
+                    "backoff_seconds": round(total_slept, 2),
+                    "added_seconds": round(last_attempt_started - started, 2),
+                    "total_seconds": round(time.monotonic() - started, 2),
+                },
+            )
     assert last is not None
     detail = (last.stderr or last.stdout or "")[-2000:]
     reason = classify_ytdlp_failure(last.stderr or "")

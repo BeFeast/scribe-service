@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 import subprocess
@@ -1118,6 +1119,64 @@ def test_transient_retry_metrics_untouched_without_retry(monkeypatch) -> None:
 
     assert {k: _run_sample(*k) for k in keys} == before
     assert {r: _retry_sample(r) for r, _ in keys} == before_retries
+
+
+def _downloader_records(caplog, msg: str) -> list:
+    return [r for r in caplog.records if r.name == "scribe.downloader" and r.getMessage() == msg]
+
+
+def test_transient_retry_logs_each_retry_and_recovered_run(monkeypatch, caplog) -> None:
+    """#527: a recovered run is attributable from the log (URL, reason, attempts,
+    seconds the retries added), not only from process-wide counters."""
+    _scripted_run(monkeypatch, [_BOTWALL, _BOTWALL, None])
+    url = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+    caplog.set_level(logging.INFO, logger="scribe.downloader")
+
+    assert downloader._run_ytdlp(["yt-dlp", url]).returncode == 0
+
+    retries = _downloader_records(caplog, "download transient retry")
+    assert [r.attempt for r in retries] == [1, 2]
+    assert all(r.levelno == logging.WARNING for r in retries)
+    assert all(r.url == url and r.reason == REASON_BOTWALL_TRANSIENT for r in retries)
+    # Zero jitter: 8s then 16s.
+    assert [r.backoff_seconds for r in retries] == [8.0, 16.0]
+    assert all(r.attempt_seconds >= 0 for r in retries)
+    (run,) = _downloader_records(caplog, "download transient run")
+    assert run.levelno == logging.INFO
+    assert (run.url, run.reason, run.outcome, run.attempts) == (
+        url, REASON_BOTWALL_TRANSIENT, "recovered", 3,
+    )
+    assert run.backoff_seconds == 24.0
+    assert 0 <= run.added_seconds <= run.total_seconds
+
+
+def test_transient_retry_logs_exhausted_run_as_failed_warning(monkeypatch, caplog) -> None:
+    _scripted_run(monkeypatch, [_MEDIA_403])
+    caplog.set_level(logging.INFO, logger="scribe.downloader")
+
+    with pytest.raises(DownloadError):
+        downloader._run_ytdlp(["yt-dlp", "x"])
+
+    assert len(_downloader_records(caplog, "download transient retry")) == downloader.MAX_TRIES - 1
+    (run,) = _downloader_records(caplog, "download transient run")
+    assert run.levelno == logging.WARNING
+    assert (run.reason, run.outcome, run.attempts) == (
+        REASON_MEDIA_403_TRANSIENT, "failed", downloader.MAX_TRIES,
+    )
+
+
+def test_transient_retry_logs_nothing_without_retry(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.DEBUG, logger="scribe.downloader")
+    _scripted_run(monkeypatch, [None])
+    downloader._run_ytdlp(["yt-dlp", "x"])
+    _scripted_run(monkeypatch, ["Private video"])
+    with pytest.raises(DownloadError):
+        downloader._run_ytdlp(["yt-dlp", "x"])
+    _scripted_run(monkeypatch, [_BOTWALL])
+    with pytest.raises(DownloadError):
+        downloader._run_ytdlp(["yt-dlp", "x"], transient_retries=False)
+
+    assert [r for r in caplog.records if r.name == "scribe.downloader"] == []
 
 
 def test_metrics_endpoint_exposes_transient_retry_counters(monkeypatch) -> None:
