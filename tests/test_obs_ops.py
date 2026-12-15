@@ -154,11 +154,12 @@ def test_backup_heartbeat_fresh(tmp_path, monkeypatch):
 
 def test_system_rollcall_returns_core_entries(monkeypatch):
     """The rollcall must include the six labels documented in the issue."""
-    # Force the Postgres probe to fail without touching a real DB; the other
-    # probes are pure-Python or read gauges, so the rollcall stays offline.
+    # Force the Postgres probe to fail without touching a real DB; stub Chhoto so
+    # we do not issue a live HEAD to settings.shortlink_base.
     def _boom():
         raise RuntimeError("no DB in this unit test")
     monkeypatch.setattr(ops, "_probe_postgres", _boom)
+    monkeypatch.setattr(ops, "_probe_chhoto", lambda: ("HTTP 200 (stubbed)", "ok"))
 
     rollcall = ops._system_rollcall()
     labels = [item["label"] for item in rollcall]
@@ -187,6 +188,7 @@ def test_rollcall_reports_elevenlabs_credits_when_in_chain(monkeypatch):
     from scribe.pipeline import transcribe_providers as tp
 
     monkeypatch.setattr(ops, "_probe_postgres", lambda: ("stub", "ok"))
+    monkeypatch.setattr(ops, "_probe_chhoto", lambda: ("HTTP 200 (stubbed)", "ok"))
     monkeypatch.setattr(ops.settings, "transcribe_providers", ["elevenlabs", "groq", "vast"])
     tp._reset_elevenlabs_state_for_test()
     try:
