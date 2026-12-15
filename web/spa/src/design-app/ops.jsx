@@ -114,24 +114,41 @@ export function OpsPage({ navigate, loading, error, onRefresh, onRetryJob, onDel
   );
 }
 
+// Pure geometry for the spend sparkline. The fallback snapshot (cap 0, empty
+// series) and a single-day series would otherwise divide by zero and emit NaN
+// SVG attributes; those parts are dropped instead of drawn.
+// Spend is never negative; anything non-finite or below zero plots as 0 so
+// the geometry stays inside the viewBox and never produces NaN/Infinity.
+const spendValue = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
+export function sparklineGeometry(series, cap, w = 100, h = 100) {
+  const values = (Array.isArray(series) ? series : []).map(spendValue);
+  const capValue = spendValue(cap);
+  const max = Math.max(...values, capValue);
+  const scale = (v) => (max > 0 ? h - (v / max) * h * 0.85 - 6 : h - 6);
+  const pts = values.map((v, i) => {
+    const x = values.length > 1 ? (i / (values.length - 1)) * w : w;
+    return [x, scale(v)];
+  });
+  const linePath = pts.length > 0 ? "M " + pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" L ") : "";
+  const areaPath = linePath ? linePath + ` L ${w},${h} L 0,${h} Z` : "";
+  const capY = capValue > 0 ? scale(capValue) : null;
+  return { pts, linePath, areaPath, capY };
+}
+
 function Sparkline({ series, cap }) {
   const w = 100, h = 100;
-  const max = Math.max(...series, cap);
-  const pts = series.map((v, i) => {
-    const x = (i / (series.length - 1)) * w;
-    const y = h - (v / max) * h * 0.85 - 6;
-    return [x, y];
-  });
-  const linePath = "M " + pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" L ");
-  const areaPath = linePath + ` L ${w},${h} L 0,${h} Z`;
-  const capY = h - (cap / max) * h * 0.85 - 6;
+  const { pts, linePath, areaPath, capY } = sparklineGeometry(series, cap, w, h);
   return (
     <svg className="spark" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none"
          style={{height: 80, marginTop: 12}}>
-      <line x1="0" x2={w} y1={capY} y2={capY}
-            stroke="var(--err)" strokeWidth="0.5" strokeDasharray="2 2"/>
-      <path d={areaPath} className="area" opacity="0.4"/>
-      <path d={linePath} className="line"/>
+      {capY !== null && <line x1="0" x2={w} y1={capY} y2={capY}
+            stroke="var(--err)" strokeWidth="0.5" strokeDasharray="2 2"/>}
+      {areaPath && <path d={areaPath} className="area" opacity="0.4"/>}
+      {linePath && <path d={linePath} className="line"/>}
       {pts.map((p, i) => (
         <circle key={i} cx={p[0]} cy={p[1]} r={i === pts.length - 1 ? 2 : 0.8} className="dot"/>
       ))}
