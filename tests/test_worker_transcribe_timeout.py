@@ -16,7 +16,10 @@ def _patch_stuck_transcribe(monkeypatch, tmp_path) -> list[int]:
     key_path.write_text("key", encoding="utf-8")
 
     monkeypatch.setattr(settings, "vast_api_key", "vast-test-key")
-    monkeypatch.setattr(settings, "transcribe_timeout_secs", 0.05)
+    # Keep well under stuck_run's 1s sleep, but above CI scheduling jitter: a
+    # 50ms wall-clock budget can fire before the daemon thread registers the
+    # mocked Vast instance, leaving destroy uncalled and flaking asserts.
+    monkeypatch.setattr(settings, "transcribe_timeout_secs", 0.3)
     monkeypatch.setattr(whisper_client, "_ensure_local_ssh_key", lambda: (key_path, "ssh-ed25519 test"))
     monkeypatch.setattr(whisper_client, "_ensure_vast_ssh_key", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(

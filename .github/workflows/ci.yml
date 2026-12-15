@@ -19,8 +19,11 @@ jobs:
           POSTGRES_USER: scribe
           POSTGRES_PASSWORD: scribe
           POSTGRES_DB: scribe_test
+        # Ephemeral host port avoids 0.0.0.0:5432 collisions when Forgejo runs
+        # multiple service containers on one runner (GitHub connects via
+        # job.services.postgres.ports[5432] below).
         ports:
-          - 5432:5432
+          - 5432
         options: >-
           --health-cmd "pg_isready -U scribe -d scribe_test"
           --health-interval 5s
@@ -41,10 +44,12 @@ jobs:
         run: |
           if [[ "${GITHUB_SERVER_URL}" == "https://github.com" ]]; then
             postgres_host="localhost"
+            postgres_port="${{ job.services.postgres.ports[5432] }}"
           else
             postgres_host="postgres"
+            postgres_port="5432"
           fi
-          database_url="postgresql+psycopg://scribe:scribe@${postgres_host}:5432/scribe_test"
+          database_url="postgresql+psycopg://scribe:scribe@${postgres_host}:${postgres_port}/scribe_test"
           {
             echo "SCRIBE_TEST_DATABASE_URL=${database_url}"
             echo "SCRIBE_DATABASE_URL=${database_url}"
