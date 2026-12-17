@@ -113,3 +113,67 @@ def test_ytdlp_version_age_days_parses_date_versions():
     assert ytdlp_version_age_days("2026.08.19", today=date(2026, 12, 2)) == 105
     assert ytdlp_version_age_days("2026.11.23.1", today=date(2026, 12, 2)) == 9
     assert ytdlp_version_age_days("nightly", today=date(2026, 12, 2)) is None
+
+
+def test_next_canary_delay_rechecks_once_after_red(monkeypatch):
+    from scribe.config import settings
+
+    monkeypatch.setattr(settings, "download_canary_interval_seconds", 86_400)
+    monkeypatch.setattr(settings, "download_canary_recheck_after_red_seconds", 3_600)
+    nxt = download_canary.next_canary_delay
+
+    assert nxt(True, was_recheck=False) == (86_400, False)
+    # First red: one early recheck instead of a full day of a red gauge.
+    assert nxt(False, was_recheck=False) == (3_600, True)
+    # Red recheck: back to the normal cadence (at most two alerts per cycle).
+    assert nxt(False, was_recheck=True) == (86_400, False)
+    assert nxt(True, was_recheck=True) == (86_400, False)
+
+
+def test_next_canary_delay_recheck_disabled_and_clamped(monkeypatch):
+    from scribe.config import settings
+
+    monkeypatch.setattr(settings, "download_canary_interval_seconds", 86_400)
+    monkeypatch.setattr(settings, "download_canary_recheck_after_red_seconds", 0)
+    assert download_canary.next_canary_delay(False, was_recheck=False) == (86_400, False)
+
+    monkeypatch.setattr(settings, "download_canary_recheck_after_red_seconds", 5)
+    assert download_canary.next_canary_delay(False, was_recheck=False) == (60, True)
+
+    # Never later than the normal cadence.
+    monkeypatch.setattr(settings, "download_canary_interval_seconds", 600)
+    monkeypatch.setattr(settings, "download_canary_recheck_after_red_seconds", 7_200)
+    assert download_canary.next_canary_delay(False, was_recheck=False) == (600, True)
+
+
+def test_canary_loop_rechecks_after_red(monkeypatch):
+    import asyncio
+
+    from scribe.config import settings
+
+    monkeypatch.setattr(settings, "download_canary_enabled", True)
+    monkeypatch.setattr(settings, "download_canary_initial_delay_seconds", 0)
+    monkeypatch.setattr(settings, "download_canary_interval_seconds", 86_400)
+    monkeypatch.setattr(settings, "download_canary_recheck_after_red_seconds", 3_600)
+    results = iter([False, False, True])
+    freshness_calls: list[int] = []
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(download_canary, "run_download_canary", lambda: next(results))
+    monkeypatch.setattr(
+        download_canary, "check_ytdlp_freshness", lambda: freshness_calls.append(1)
+    )
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) >= 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(download_canary.asyncio, "sleep", fake_sleep)
+    try:
+        asyncio.run(download_canary.run_download_canary_loop())
+    except asyncio.CancelledError:
+        pass
+    assert sleeps == [3_600, 86_400, 86_400]
+    # The staleness alert is not repeated on the early recheck.
+    assert len(freshness_calls) == 2

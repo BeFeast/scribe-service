@@ -569,6 +569,11 @@ class Settings(BaseSettings):
     download_canary_url: str = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
     download_canary_interval_seconds: int = 86_400
     download_canary_initial_delay_seconds: int = 600
+    # After a red run, re-check once this soon instead of holding the gauge red
+    # for a full interval: a transient YouTube bot wall otherwise pins
+    # download_canary_status at 0 for ~24 h. A second red falls back to the
+    # normal interval (at most two alerts per cycle). <= 0 disables the recheck.
+    download_canary_recheck_after_red_seconds: int = 3_600
     download_canary_runbook_url: str = (
         "https://github.com/BeFeast/scribe-service/blob/main/docs/runbooks/download-canary.md"
     )

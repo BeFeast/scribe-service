@@ -2,8 +2,8 @@
 
 The download canary exercises the real yt-dlp path (metadata + audio stream)
 against a known-stable public video on a fixed cadence (default: every 24 h,
-600 s after worker start). When it goes red the operator gets a Telegram alert
-that links to this page.
+600 s after worker start; a red run is re-checked once after 1 h). When it
+goes red the operator gets a Telegram alert that links to this page.
 
 Signal:
 
@@ -116,5 +116,8 @@ Same flow, opposite direction. Bumps should be deliberate, not implicit:
 - `SCRIBE_DOWNLOAD_CANARY_INTERVAL_SECONDS` — cadence; default `86400`.
 - `SCRIBE_DOWNLOAD_CANARY_INITIAL_DELAY_SECONDS` — wait after process start
   before the first run; default `600`.
+- `SCRIBE_DOWNLOAD_CANARY_RECHECK_AFTER_RED_SECONDS` — after a red run, re-check
+  once this soon (a second red waits the normal cadence); default `3600`,
+  `0` disables.
 - `SCRIBE_DOWNLOAD_CANARY_RUNBOOK_URL` — the link included in alert text;
   defaults to this file on `main`.

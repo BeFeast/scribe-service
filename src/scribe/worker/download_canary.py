@@ -111,21 +111,41 @@ def _record_failure(url: str, detail: str) -> None:
     send_admin_alert(alert)
 
 
+def next_canary_delay(ok: bool, *, was_recheck: bool) -> tuple[int, bool]:
+    """Seconds until the next canary run and whether that run is a recheck.
+
+    A red run that was not itself a recheck schedules one early recheck
+    (``download_canary_recheck_after_red_seconds``), so a transient bot wall
+    clears within the hour instead of holding the gauge red for a whole
+    interval. Everything else waits the normal interval.
+    """
+    interval = max(60, settings.download_canary_interval_seconds)
+    recheck = settings.download_canary_recheck_after_red_seconds
+    if not ok and not was_recheck and recheck > 0:
+        return min(interval, max(60, recheck)), True
+    return interval, False
+
+
 async def run_download_canary_loop() -> None:
     """Periodic canary loop. Started from the FastAPI lifespan."""
     if not settings.download_canary_enabled:
         log.info("download canary disabled (SCRIBE_DOWNLOAD_CANARY_ENABLED=false)")
         return
     initial_delay = max(0, settings.download_canary_initial_delay_seconds)
-    interval = max(60, settings.download_canary_interval_seconds)
     if initial_delay:
         await asyncio.sleep(initial_delay)
+    is_recheck = False
     while True:
+        ok = False
         try:
-            await asyncio.to_thread(check_ytdlp_freshness)
-            await asyncio.to_thread(run_download_canary)
+            if not is_recheck:
+                await asyncio.to_thread(check_ytdlp_freshness)
+            ok = await asyncio.to_thread(run_download_canary)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("download canary iteration crashed")
-        await asyncio.sleep(interval)
+        delay, is_recheck = next_canary_delay(ok, was_recheck=is_recheck)
+        if is_recheck:
+            log.info("download canary recheck scheduled", extra={"delay_seconds": delay})
+        await asyncio.sleep(delay)
