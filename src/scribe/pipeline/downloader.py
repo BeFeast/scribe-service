@@ -615,6 +615,24 @@ def _cookies_tempfile(blob: str | None):
             pass
 
 
+_FALLBACK_FORMATS = "ba/best[height<=360]/18"
+
+
+def audio_format_selector(max_abr_kbps: int | None = None) -> str:
+    """yt-dlp `-f` selector for the transcription download (#527).
+
+    Prefers the best audio-only stream at or under `max_abr_kbps` (formats
+    whose bitrate is unknown still qualify via `<=?`), then the uncapped best
+    audio, then a small muxed video for audio-less listings. ``None`` reads
+    ``settings.download_audio_max_abr_kbps``; a value <= 0 drops the cap.
+    """
+    if max_abr_kbps is None:
+        max_abr_kbps = settings.download_audio_max_abr_kbps
+    if max_abr_kbps and max_abr_kbps > 0:
+        return f"ba[abr<=?{int(max_abr_kbps)}]/{_FALLBACK_FORMATS}"
+    return _FALLBACK_FORMATS
+
+
 def download_audio(
     url: str,
     dest_dir: Path,
@@ -686,7 +704,7 @@ def download_audio(
             "--no-simulate", "--no-quiet", "--no-progress",
             "--match-filter", _LIVE_MATCH_FILTER,
             "--concurrent-fragments", "4",
-            "-f", "ba/best[height<=360]/18",
+            "-f", audio_format_selector(),
             "-o", out_tmpl,
             "--print", _META_PRINT_TEMPLATE,
             "--print", _FILE_PRINT_TEMPLATE,

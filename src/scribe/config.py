@@ -205,6 +205,16 @@ class Settings(BaseSettings):
     # Values <= 0 omit --sleep-requests.
     download_sleep_requests_s: float = 0.5
 
+    # Upper bound (kbps) on the audio-only stream yt-dlp picks (#527). Speech
+    # transcription gains nothing above ~70 kbps Opus, while YouTube's top
+    # audio stream (itag 251, ~130-160 kbps) doubles the bytes downloaded and
+    # then uploaded as-is to ElevenLabs. The selector prefers the best audio
+    # at or under this bitrate (`ba[abr<=?N]`; formats with an unknown bitrate
+    # still qualify) and falls back to the plain best audio when no such
+    # stream exists, so sites with only higher-bitrate audio keep working.
+    # <= 0 restores the uncapped `ba` selector.
+    download_audio_max_abr_kbps: int = 96
+
     # Vast.ai — whisper only
     vast_api_key: str = ""
     transcribe_timeout_secs: int = 1800

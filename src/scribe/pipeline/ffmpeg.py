@@ -1,7 +1,7 @@
 """ffmpeg audio normalization — single pass to 16 kHz mono wav for whisper.
 
-Input may be any audio or video container (yt-dlp's `ba/best[height<=360]/18`
-selector can yield m4a/webm/opus audio or, as a fallback, a small video file).
+Input may be any audio or video container (the downloader's audio-first
+selector, `downloader.audio_format_selector`, can yield m4a/webm/opus audio or, as a fallback, a small video file).
 `-vn` drops any video stream; `-ar 16000 -ac 1` is what faster-whisper wants.
 
 For uploaded sources (#408) this module also validates the upload with ffprobe

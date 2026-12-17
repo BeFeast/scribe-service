@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from scribe.config import settings
 from scribe.pipeline import downloader
 from scribe.pipeline.downloader import (
     REASON_BOTWALL_TRANSIENT,
@@ -823,7 +824,7 @@ def test_download_audio_single_pass_invokes_ytdlp_once(
 
     def invoke(args, deadline):
         seen_calls.append(list(args))
-        assert args[args.index("-f") + 1] == "ba/best[height<=360]/18"
+        assert args[args.index("-f") + 1] == "ba[abr<=?96]/ba/best[height<=360]/18"
         assert args[args.index("--max-filesize") + 1] == "1234"
         assert "--no-simulate" in args
         assert "--no-quiet" in args
@@ -1210,3 +1211,59 @@ def test_metrics_endpoint_exposes_transient_retry_counters(monkeypatch) -> None:
     )
     assert line in resp.text
     assert 'scribe_download_transient_retries_total{reason="media_403_transient"}' in resp.text
+
+
+def test_audio_format_selector_caps_bitrate_by_default(monkeypatch) -> None:
+    """#527: the transcription download prefers a speech-sized audio stream."""
+    monkeypatch.setattr(settings, "download_audio_max_abr_kbps", 96)
+    assert downloader.audio_format_selector() == "ba[abr<=?96]/ba/best[height<=360]/18"
+    assert downloader.audio_format_selector(64) == "ba[abr<=?64]/ba/best[height<=360]/18"
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+def test_audio_format_selector_cap_disabled(monkeypatch, cap: int) -> None:
+    monkeypatch.setattr(settings, "download_audio_max_abr_kbps", cap)
+    assert downloader.audio_format_selector() == "ba/best[height<=360]/18"
+
+
+def _pick(selector: str, formats: list[dict]) -> str:
+    """Resolve `selector` with yt-dlp's own format-selection engine."""
+    from yt_dlp import YoutubeDL
+
+    full = [
+        {"url": f"https://example.invalid/{fmt['format_id']}", "protocol": "https", **fmt}
+        for fmt in formats
+    ]
+    with YoutubeDL({"quiet": True}) as ydl:
+        picked = list(ydl.build_format_selector(selector)({"id": "x", "formats": full}))
+    assert picked, selector
+    return picked[0]["format_id"]
+
+
+_YT_AUDIO = [
+    {"format_id": "139", "ext": "m4a", "acodec": "mp4a.40.5", "vcodec": "none", "abr": 48.8},
+    {"format_id": "249", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 52.1},
+    {"format_id": "250", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 68.9},
+    {"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 129.5},
+    {"format_id": "251", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 134.0},
+    {"format_id": "18", "ext": "mp4", "acodec": "mp4a.40.2", "vcodec": "avc1", "height": 360,
+     "abr": 96.0, "vbr": 400.0},
+]
+
+
+def test_audio_format_selector_picks_speech_sized_youtube_stream() -> None:
+    """With the default cap yt-dlp picks Opus ~70 kbps (250), not 251/140."""
+    assert _pick(downloader.audio_format_selector(96), _YT_AUDIO) == "250"
+    assert _pick(downloader.audio_format_selector(0), _YT_AUDIO) == "251"
+
+
+def test_audio_format_selector_falls_back_when_only_high_bitrate_audio() -> None:
+    """A podcast host serving only a 192 kbps MP3 still downloads it."""
+    formats = [{"format_id": "mp3", "ext": "mp3", "acodec": "mp3", "vcodec": "none", "abr": 192.0}]
+    assert _pick(downloader.audio_format_selector(96), formats) == "mp3"
+
+
+def test_audio_format_selector_keeps_unknown_bitrate_audio() -> None:
+    """Formats without an `abr` still qualify (`<=?`), e.g. a bare direct-media URL."""
+    formats = [{"format_id": "direct", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none"}]
+    assert _pick(downloader.audio_format_selector(96), formats) == "direct"
