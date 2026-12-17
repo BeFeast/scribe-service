@@ -13,13 +13,17 @@ COPY web/spa ./
 RUN bun run build
 
 
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+# When updating the Python base or uv image below, run
+# `docker buildx imagetools inspect <image:tag>` and copy the top-level
+# index digest. Verify that it includes linux/amd64 and linux/arm64.
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/usr/local/bin:${PATH}" \
     UV_LINK_MODE=copy \
+    UV_TOOL_BIN_DIR=/usr/local/bin \
     UV_PROJECT_ENVIRONMENT=/app/.venv \
     SCRIBE_TEMP_DIR=/data/tmp \
     HOME=/home/scribe \
@@ -46,6 +50,7 @@ RUN npm install -g --no-audit --no-fund @openai/codex@0.130.0 \
 
 # Python deps — install in two passes so the lockfile layer is cached even
 # when only application source changes.
+COPY --from=ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 /uv /uvx /usr/local/bin/
 WORKDIR /app
 COPY pyproject.toml ./
 COPY uv.lock* ./
