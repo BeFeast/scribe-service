@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.13] - 2026-12-17
+
+_Bump: patch_
+
+- chore(deps): bump python-multipart to 0.0.35 (#555)
+
 ## [v0.34.12] - 2026-12-16
 
 _Bump: patch_
