@@ -168,7 +168,7 @@ def test_defaults() -> None:
     assert s.elevenlabs_api_key == ""
     assert s.elevenlabs_model == "scribe_v3"
     assert s.elevenlabs_diarize is True
-    assert s.elevenlabs_compress_over_mb == pytest.approx(32.0)
+    assert s.elevenlabs_compress_over_mb == pytest.approx(64.0)
     assert s.elevenlabs_monthly_credit_cap_fraction == pytest.approx(0.80)
     assert s.elevenlabs_monthly_credit_cap == 0
     assert s.elevenlabs_account_reserve_fraction == pytest.approx(0.10)
@@ -368,7 +368,7 @@ def test_slices_offset_times_and_prefix_speakers(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", fake_prepare)
     _install(monkeypatch)
     result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
-    assert seen["compress"] == int(32.0 * 1024 * 1024)
+    assert seen["compress"] == int(64.0 * 1024 * 1024)
     assert seen["max_bytes"] == int(500.0 * 1024 * 1024)
     assert [s["speaker"] for s in result.segments] == [
         "c1_speaker_0", "c1_speaker_1", "c2_speaker_0", "c2_speaker_1",
@@ -1001,7 +1001,13 @@ def _phase(phase: str, suffix: str = "_count") -> float:
 
 
 def test_reserve_and_request_phases_are_timed_separately(monkeypatch, tmp_path) -> None:
-    """#527: /metrics splits the subscription read + reservation from upload+ASR."""
+    """#527: /metrics splits upload prep, subscription reserve, and upload+ASR."""
+    real_prepare = transcribe_providers.ffmpeg.prepare_upload_chunks
+
+    def fake_prepare(*args, **kwargs):
+        time.sleep(0.01)
+        return real_prepare(*args, **kwargs)
+
     def fake_get(url, **kwargs):
         time.sleep(0.02)
         return _Resp(200, _sub())
@@ -1010,17 +1016,32 @@ def test_reserve_and_request_phases_are_timed_separately(monkeypatch, tmp_path) 
         time.sleep(0.06)
         return _Resp(200, _stt_payload())
 
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", fake_prepare)
     monkeypatch.setattr(transcribe_providers.httpx, "get", fake_get)
     monkeypatch.setattr(transcribe_providers.httpx, "post", fake_post)
-    before = {p: (_phase(p), _phase(p, "_sum")) for p in ("reserve", "request")}
+    before = {p: (_phase(p), _phase(p, "_sum")) for p in ("prepare", "reserve", "request")}
 
     ElevenLabsTranscribeProvider(_settings(), budget=_Budget()).transcribe(_request(tmp_path))
     transcribe_providers._wait_for_subscription_refresh()
 
+    assert _phase("prepare") == before["prepare"][0] + 1
     assert _phase("reserve") == before["reserve"][0] + 1
     assert _phase("request") == before["request"][0] + 1
+    assert _phase("prepare", "_sum") - before["prepare"][1] >= 0.008
     assert _phase("request", "_sum") - before["request"][1] >= 0.05
     assert _phase("reserve", "_sum") - before["reserve"][1] >= 0.015
+
+
+def test_prepare_phase_observed_when_audio_prep_fails(monkeypatch, tmp_path) -> None:
+    def boom(*_a, **_k):
+        raise transcribe_providers.ffmpeg.FfmpegError("opus encode failed")
+
+    monkeypatch.setattr(transcribe_providers.ffmpeg, "prepare_upload_chunks", boom)
+    before = _phase("prepare")
+    with pytest.raises(TranscribeProviderError) as exc:
+        ElevenLabsTranscribeProvider(_settings(), budget=_Budget()).transcribe(_request(tmp_path))
+    assert exc.value.reason == "elevenlabs_audio_prep"
+    assert _phase("prepare") == before + 1
 
 
 def test_request_phase_observed_when_upload_fails(monkeypatch, tmp_path) -> None:

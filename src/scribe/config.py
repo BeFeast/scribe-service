@@ -359,10 +359,11 @@ class Settings(BaseSettings):
     # Audio over this size is re-encoded to Opus before the upload; a single
     # request holds files up to elevenlabs_max_upload_mb (Opus 32 kbps ≈ 0.24
     # MB/min, so one request covers recordings far longer than Scribe sees).
-    # 32 MB covers ~27-33 min of direct YouTube Opus/AAC audio (~128-160 kbps)
-    # without paying CPU re-encode latency, while still compressing multi-hour
-    # streams or large uncompressed WAVs before upload (#527).
-    elevenlabs_compress_over_mb: float = 32.0
+    # 64 MB covers ~55 min of direct YouTube Opus/AAC audio (~128-160 kbps) and
+    # 16-24 min high-bitrate podcasts (192-320 kbps) without paying ~33-48 s of
+    # CPU re-encode latency, while still compressing multi-hour streams or
+    # large uncompressed WAVs before upload (#527).
+    elevenlabs_compress_over_mb: float = 64.0
     elevenlabs_max_upload_mb: float = 500.0
     elevenlabs_credits_per_minute: float = 18.4
     # Creator plan: $22 for 121 000 credits.

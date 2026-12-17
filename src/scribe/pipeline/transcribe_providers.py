@@ -712,11 +712,12 @@ class _HostedWhisperProvider:
         if request.source_audio is not None and request.source_has_video:
             prepare_kwargs["has_video"] = True
         try:
-            chunks = ffmpeg.prepare_upload_chunks(
-                audio_src,
-                request.upload_workdir(self.name),
-                **prepare_kwargs,
-            )
+            with metrics.time_transcribe_provider_phase(self.name, "prepare"):
+                chunks = ffmpeg.prepare_upload_chunks(
+                    audio_src,
+                    request.upload_workdir(self.name),
+                    **prepare_kwargs,
+                )
         except ffmpeg.FfmpegError as exc:
             raise TranscribeProviderError(
                 reason=f"{self.name}_audio_prep", details=str(exc)
@@ -1268,11 +1269,12 @@ class ElevenLabsTranscribeProvider:
         if request.source_audio is not None and request.source_has_video:
             prepare_kwargs["has_video"] = True
         try:
-            chunks = ffmpeg.prepare_upload_chunks(
-                audio_src,
-                request.upload_workdir(self.name),
-                **prepare_kwargs,
-            )
+            with metrics.time_transcribe_provider_phase(self.name, "prepare"):
+                chunks = ffmpeg.prepare_upload_chunks(
+                    audio_src,
+                    request.upload_workdir(self.name),
+                    **prepare_kwargs,
+                )
         except ffmpeg.FfmpegError as exc:
             raise TranscribeProviderError(reason="elevenlabs_audio_prep", details=str(exc)) from exc
         chunk_seconds = [

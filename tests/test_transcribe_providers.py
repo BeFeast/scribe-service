@@ -672,9 +672,12 @@ def test_groq_request_phase_observed_per_slice(monkeypatch, tmp_path) -> None:
         lambda *_a, **_k: _FakeResp(200, payload={"text": "hi", "language": "en", "duration": 600.0}),
     )
     labels = {"provider": "groq", "phase": "request"}
+    prep_labels = {"provider": "groq", "phase": "prepare"}
     name = "scribe_transcribe_provider_phase_seconds_count"
     before = REGISTRY.get_sample_value(name, labels) or 0.0
+    before_prep = REGISTRY.get_sample_value(name, prep_labels) or 0.0
     GroqTranscribeProvider(_groq_settings()).transcribe(_req(tmp_path))
+    assert REGISTRY.get_sample_value(name, prep_labels) == before_prep + 1
     assert REGISTRY.get_sample_value(name, labels) == before + 2
     assert REGISTRY.get_sample_value(name, {"provider": "groq", "phase": "reserve"}) is None
 

@@ -225,6 +225,8 @@ def test_metrics_route_exposes_provider_phase_histogram(monkeypatch):
     from scribe.api import routes as routes_module
     from scribe.main import app
 
+    with metrics.time_transcribe_provider_phase("elevenlabs", "prepare"):
+        pass
     with metrics.time_transcribe_provider_phase("elevenlabs", "reserve"):
         pass
 
@@ -241,6 +243,10 @@ def test_metrics_route_exposes_provider_phase_histogram(monkeypatch):
 
     assert resp.status_code == 200
     assert "# TYPE scribe_transcribe_provider_phase_seconds histogram" in resp.text
+    assert (
+        'scribe_transcribe_provider_phase_seconds_count{phase="prepare",provider="elevenlabs"}'
+        in resp.text
+    )
     assert (
         'scribe_transcribe_provider_phase_seconds_count{phase="reserve",provider="elevenlabs"}'
         in resp.text

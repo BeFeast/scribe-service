@@ -56,15 +56,16 @@ stage_duration_seconds = Histogram(
     buckets=STAGE_DURATION_BUCKETS,
 )
 
-# Hosted transcription provider phases (#527): `reserve` is the pre-upload
-# credit check (ElevenLabs GET /v1/user/subscription + budget reservation),
-# `request` is one upload+ASR HTTP call (per slice when audio is split).
-# Observed on success and failure alike; outcome lives in
+# Hosted transcription provider phases (#527): `prepare` is audio upload prep
+# (passthrough check or ffmpeg Opus re-encode/slicing), `reserve` is the
+# pre-upload credit check (ElevenLabs GET /v1/user/subscription + budget
+# reservation), `request` is one upload+ASR HTTP call (per slice when audio is
+# split). Observed on success and failure alike; outcome lives in
 # scribe_transcribe_provider_calls_total.
-TRANSCRIBE_PROVIDER_PHASES = ("reserve", "request")
+TRANSCRIBE_PROVIDER_PHASES = ("prepare", "reserve", "request")
 transcribe_provider_phase_seconds = Histogram(
     "scribe_transcribe_provider_phase_seconds",
-    "Wall time of hosted transcription provider phases (reserve/request).",
+    "Wall time of hosted transcription provider phases (prepare/reserve/request).",
     labelnames=("provider", "phase"),
     buckets=(0.25, 0.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 25, 30, 40, 50, 60, 90, 120, 300, 600),
 )
