@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -401,6 +403,62 @@ def _stub_httpx_post(
 
     monkeypatch.setattr(summary_providers.httpx, "post", fake_post)
     return calls
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_cliproxy_summary_phase_observations(monkeypatch, caplog, timed_out):
+    monkeypatch.setattr(summarizer.settings, "summary_providers", ["cliproxy"])
+    monkeypatch.setattr(summarizer.settings, "cliproxy_base_url", "https://summary.invalid/v1")
+    monkeypatch.setattr(summarizer.settings, "cliproxy_api_key", "fixture-key")
+    clock = iter([0, 0.125, 0.125, 0.25, 0.25, 40.25])
+    monkeypatch.setattr(metrics, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    calls = _stub_httpx_post(
+        monkeypatch,
+        json_body={"choices": [{"message": {"content": _OK_MARKDOWN}}]},
+        raise_exc=httpx.ReadTimeout("fixture timeout") if timed_out else None,
+    )
+    histogram = metrics.summary_phase_seconds
+    expected = {"prepare": 0.125, "encode": 0.125, "http_request": 40.0}
+    metric_name = "scribe_summary_phase_seconds"
+
+    def samples():
+        return {
+            (sample.name, sample.labels["phase"]): sample.value
+            for metric in histogram.collect()
+            for sample in metric.samples
+            if sample.name in {f"{metric_name}_count", f"{metric_name}_sum"}
+        }
+
+    before = samples()
+    # Alembic's fileConfig can disable existing loggers during the full suite.
+    phase_logger = logging.getLogger("scribe.summary.timing")
+    monkeypatch.setattr(phase_logger, "disabled", False)
+    with caplog.at_level("INFO", logger="scribe.summary.timing"):
+        kwargs = {"title": "Fixture", "prompt_body": "Fixture prompt"}
+        if timed_out:
+            with pytest.raises(summarizer.SummarizeError, match="cliproxy=timeout"):
+                summarizer.summarize("fixture transcript", **kwargs)
+        else:
+            result = summarizer.summarize("fixture transcript", **kwargs)
+            assert result == summarizer.validate_and_canonicalize(_OK_MARKDOWN)
+
+    assert len(calls) == 1
+    payload = json.loads(calls[0]["content"])
+    assert payload["stream"] is False
+    assert payload["messages"] == [
+        {"role": "user", "content": "Fixture prompt\n\nTranscript to summarize:\n\nfixture transcript"}
+    ]
+    after = samples()
+    for phase, duration in expected.items():
+        count = (f"{metric_name}_count", phase)
+        total = (f"{metric_name}_sum", phase)
+        assert after[count] - before.get(count, 0) == 1
+        assert after[total] - before.get(total, 0) == pytest.approx(duration)
+    assert [
+        (record.getMessage(), record.phase, record.duration_seconds)
+        for record in caplog.records
+        if record.name == "scribe.summary.timing"
+    ] == [("scribe.summary.phase", phase, duration) for phase, duration in expected.items()]
 
 
 def test_freellmapi_provider_200_returns_summary(

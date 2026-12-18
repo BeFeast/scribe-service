@@ -35,6 +35,7 @@ import re
 
 from scribe.alerts import send_admin_alert
 from scribe.config import settings
+from scribe.obs import metrics
 from scribe.pipeline import prompts
 from scribe.pipeline.summary_providers import (
     ProviderError,
@@ -196,19 +197,20 @@ def summarize(
     `CodexTokenRevokedError` when the whole chain failed and codex's last
     failure was a token-revoked signature.
     """
-    prompt, instructions = _build_prompt(
-        transcript_md,
-        title=title,
-        transcript_slug=transcript_slug,
-        summary_date=summary_date,
-        prompt_version=prompt_version,
-        prompt_body=prompt_body,
-    )
+    with metrics.time_summary_phase("prepare"):
+        prompt, instructions = _build_prompt(
+            transcript_md,
+            title=title,
+            transcript_slug=transcript_slug,
+            summary_date=summary_date,
+            prompt_version=prompt_version,
+            prompt_body=prompt_body,
+        )
 
-    try:
-        providers = build_provider_chain()
-    except ValueError as exc:
-        raise SummarizeError(str(exc)) from exc
+        try:
+            providers = build_provider_chain()
+        except ValueError as exc:
+            raise SummarizeError(str(exc)) from exc
 
     attempts: list[tuple[str, str]] = []
     try:

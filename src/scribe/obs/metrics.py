@@ -7,9 +7,11 @@ Naming follows Prometheus conventions: `scribe_*`, snake_case, units as suffix.
 """
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Literal
 
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, generate_latest
 
@@ -55,6 +57,30 @@ stage_duration_seconds = Histogram(
     labelnames=("stage",),
     buckets=STAGE_DURATION_BUCKETS,
 )
+
+summary_phase_seconds = Histogram(
+    "scribe_summary_phase_seconds",
+    "Wall time of summary preparation, request encoding, and HTTP calls.",
+    labelnames=("phase",),
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, *STAGE_DURATION_BUCKETS),
+)
+_summary_timing_log = logging.getLogger("scribe.summary.timing")
+
+
+@contextmanager
+def time_summary_phase(phase: Literal["prepare", "encode", "http_request"]) -> Iterator[None]:
+    """Measure a phase on exit, including failed attempts."""
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        duration = time.monotonic() - started
+        summary_phase_seconds.labels(phase=phase).observe(duration)
+        # Keep individual observations available between scrapes.
+        _summary_timing_log.info(
+            "scribe.summary.phase", extra={"phase": phase, "duration_seconds": duration}
+        )
+
 
 # Hosted transcription provider phases (#527): `prepare` is audio upload prep
 # (passthrough check or ffmpeg Opus re-encode/slicing), `reserve` is the

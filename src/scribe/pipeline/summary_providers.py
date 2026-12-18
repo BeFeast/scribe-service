@@ -814,12 +814,10 @@ class OpenAICompatibleProvider:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         try:
-            resp = httpx.post(
-                url,
-                content=json.dumps(body),
-                headers=headers,
-                timeout=self._timeout,
-            )
+            with metrics.time_summary_phase("encode"):
+                content = json.dumps(body)
+            with metrics.time_summary_phase("http_request"):
+                resp = httpx.post(url, content=content, headers=headers, timeout=self._timeout)
         except httpx.TimeoutException:
             raise ProviderTimeoutError(
                 reason="timeout",
