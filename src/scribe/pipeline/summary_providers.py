@@ -445,7 +445,12 @@ def summarize_with_chain(
 
 # ---------- concrete provider implementations --------------------------------
 
-_CODEX_USAGE_LIMIT_PATTERNS = ("usage limit", "rate limit", "quota exceeded")
+_CODEX_USAGE_LIMIT_PATTERNS = (
+    "usage limit",
+    "rate limit",
+    "quota exceeded",
+    "exceeded retry limit, last status: 429 Too Many Requests",
+)
 _CODEX_TOKEN_REVOKED_PATTERNS = (
     "token_revoked",
     "refresh_token_reused",
@@ -549,7 +554,8 @@ class CodexProvider:
       * token_revoked / refresh_token_reused / "Please log out and sign in
         again" → `ProviderUnavailableError` (caller may also fire the operator
         Telegram alert after the whole chain fails).
-      * "usage limit" / "rate limit" / "quota exceeded" → `ProviderUsageLimitError`.
+      * Usage-limit signatures or a final HTTP 429 after CLI retries →
+        `ProviderUsageLimitError`.
       * subprocess timeout → `ProviderTimeoutError`.
       * Any other non-zero return → generic `ProviderError`.
     """

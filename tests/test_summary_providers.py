@@ -69,6 +69,8 @@ _OK_MARKDOWN = (
 
 # ---------- CodexProvider -----------------------------------------------------
 
+_CODEX_RETRY_429 = "ERROR: exceeded retry limit, last status: 429 Too Many Requests\n"
+
 
 def _patch_codex_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(summarizer.settings, "codex_lock_path", str(tmp_path / "codex.lock"))
@@ -100,6 +102,7 @@ def test_codex_provider_happy_path(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         "you have hit the daily usage limit",
         "OpenAI: rate limit exceeded, try again later",
         "QUOTA EXCEEDED for this account",
+        _CODEX_RETRY_429,
     ],
 )
 def test_codex_provider_usage_limit_stderr_maps_to_usage_limit_error(
@@ -123,6 +126,7 @@ def test_codex_provider_usage_limit_stderr_maps_to_usage_limit_error(
         "Encountered invalidated oauth token for user, failing request",
         'status_code=401, message="token_revoked"',
         "ERROR: Please log out and sign in again",
+        _CODEX_RETRY_429 + 'status_code=401, message="token_revoked"',
     ],
 )
 def test_codex_provider_token_revoked_stderr_maps_to_unavailable(
@@ -155,13 +159,21 @@ def test_codex_provider_timeout_maps_to_provider_timeout(
         CodexProvider().summarize("prompt")
 
 
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "boom: unhandled",
+        "ERROR: exceeded retry limit, last status: 503 Service Unavailable",
+        "ERROR: failed to process input on line 429",
+    ],
+)
 def test_codex_provider_generic_error_when_nonzero_without_known_signature(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: str
 ) -> None:
     _patch_codex_settings(monkeypatch, tmp_path)
 
     def fake_run(cmd, input, text, capture_output, timeout):  # noqa: A002, ARG001
-        return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="boom: unhandled")
+        return subprocess.CompletedProcess(cmd, 3, stdout="", stderr=stderr)
 
     monkeypatch.setattr(summary_providers.subprocess, "run", fake_run)
     with pytest.raises(ProviderError) as exc:
@@ -892,6 +904,40 @@ def test_summarize_falls_through_codex_usage_limit_to_claude(
     assert codex.calls == 1
     assert claude.calls == 1
     assert free.calls == 0
+
+
+def test_codex_cli_retry_429_falls_back_and_trips_configured_breaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_codex_settings(monkeypatch, tmp_path)
+    monkeypatch.setattr(summarizer.settings, "summary_breaker_threshold", 2)
+    monkeypatch.setattr("scribe.alerts.send_admin_alert_background", lambda message: None)
+    cli_calls = 0
+
+    def fake_run(cmd, input, text, capture_output, timeout):  # noqa: A002, ARG001
+        nonlocal cli_calls
+        cli_calls += 1
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="private prompt text\n" + _CODEX_RETRY_429
+        )
+
+    monkeypatch.setattr(summary_providers.subprocess, "run", fake_run)
+    expected = _ok_summary()
+    fallback = _ScriptedProvider("claude", [expected] * 3)
+    chain = [CodexProvider(), fallback]
+    breaker = summary_providers.get_breaker("codex")
+
+    for state in ("closed", "tripped"):
+        attempts: list[tuple[str, str]] = []
+        assert summarize_with_chain(chain, "prompt", attempts=attempts) is expected
+        assert attempts == [("codex", "usage_limit: codex_usage_limit"), ("claude", "success")]
+        assert breaker.state == state
+
+    attempts = []
+    assert summarize_with_chain(chain, "prompt", attempts=attempts) is expected
+    assert attempts == [("codex", "skipped_tripped"), ("claude", "success")]
+    assert cli_calls == 2
+    assert fallback.calls == 3
 
 
 def test_summarize_falls_through_codex_and_claude_to_freellmapi(
