@@ -5,6 +5,17 @@
     "enabled": true,
     "schedule": ["before 6am on monday"]
   },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Dockerfile$/"],
+      "matchStrings": [
+        "(?:^|\\r?\\n)[\\t ]*RUN[\\t ]+npm install -g --no-audit --no-fund @openai/codex@(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)(?:[\\t ]+\\\\)?[\\t ]*(?:\\r?\\n|$)"
+      ],
+      "depNameTemplate": "@openai/codex",
+      "datasourceTemplate": "npm"
+    }
+  ],
   "packageRules": [
     {
       "matchDatasources": ["docker"],
