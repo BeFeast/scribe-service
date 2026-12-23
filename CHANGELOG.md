@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.27] - 2026-12-23
+
+_Bump: patch_
+
+- chore(deps): bump bun to 1.5.0 and playwright-core to 1.66.1, refresh bun locks (#572)
+
 ## [v0.34.26] - 2026-12-23
 
 _Bump: patch_
