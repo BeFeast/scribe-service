@@ -16,7 +16,7 @@ RUN bun run build
 # When updating the Python base or uv image below, run
 # `docker buildx imagetools inspect <image:tag>` and copy the top-level
 # index digest. Verify that it includes linux/amd64 and linux/arm64.
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -44,8 +44,8 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -y \
     && deno --version
 
-# codex CLI — pinned to the version used during MVP development.
-RUN npm install -g --no-audit --no-fund @openai/codex@0.130.0 \
+# codex CLI — pinned; the summarizer depends on its exec flags and error wording.
+RUN npm install -g --no-audit --no-fund @openai/codex@0.179.0 \
     && codex --version
 
 # Python deps — install in two passes so the lockfile layer is cached even
