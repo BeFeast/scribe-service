@@ -55,6 +55,25 @@ If the error is `Sign in to confirm you're not a bot` from a known-clean IP,
 it's most likely category 2; otherwise check the upstream yt-dlp release notes
 for the period since the last known-green pin.
 
+### Bot wall on every run
+
+Compare player clients inside the container before blaming the IP: `-v` prints
+`<client> player response playability status: LOGIN_REQUIRED` for each client
+that hits the wall.
+
+```bash
+docker exec scribe uv run --no-sync yt-dlp -v --simulate --no-cache-dir \
+  --extractor-args "youtube:player_client=default,web_embedded" \
+  "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+```
+
+If another client gets through, set `SCRIBE_YTDLP_PLAYER_CLIENTS` (default
+`default,web_embedded`) and recreate the container; no release is needed. Keep
+`default` first: a list without it caused deterministic 403s (#430). On
+2026-12-23 the defaults were walled, `web_embedded` downloaded, and
+`web_safari` had not helped a week earlier. `web_embedded` cannot play videos
+whose owner disabled embedding; those still need cookies.
+
 ## Rollback (revert the pin)
 
 Use this when a recent bump went red.
@@ -119,5 +138,7 @@ Same flow, opposite direction. Bumps should be deliberate, not implicit:
 - `SCRIBE_DOWNLOAD_CANARY_RECHECK_AFTER_RED_SECONDS` — after a red run, re-check
   once this soon (a second red waits the normal cadence); default `3600`,
   `0` disables.
+- `SCRIBE_YTDLP_PLAYER_CLIENTS` — YouTube player clients for the canary and for
+  jobs; default `default,web_embedded`, empty leaves the choice to yt-dlp.
 - `SCRIBE_DOWNLOAD_CANARY_RUNBOOK_URL` — the link included in alert text;
   defaults to this file on `main`.

@@ -191,9 +191,33 @@ def test_download_audio_with_pot_base_url_passes_bgutil_extractor_arg(tmp_path, 
         idx_flags = [i for i, a in enumerate(args) if a == "--extractor-args"]
         flag_values = [args[i + 1] for i in idx_flags]
         assert expected in flag_values
-        # No player_client override: client choice is left to yt-dlp defaults
-        # (#430 — the pinned list + PO tokens drew deterministic media 403s).
-        assert not any(v.startswith("youtube:player_client=") for v in flag_values)
+        # The player-client list is a separate --extractor-args value.
+        assert "youtube:player_client=default,web_embedded" in flag_values
+
+
+def test_base_args_keep_default_player_clients_first(monkeypatch) -> None:
+    """Fallback clients go behind yt-dlp's defaults, never instead of them
+    (#430 — a pin without `default` drew deterministic media 403s)."""
+    prefix = "youtube:player_client="
+
+    def clients(args: list[str]) -> list[str]:
+        values = [args[i + 1] for i, a in enumerate(args) if a == "--extractor-args"]
+        return [v.removeprefix(prefix) for v in values if v.startswith(prefix)]
+
+    assert clients(downloader._base_args("deno")) == ["default,web_embedded"]
+
+    # Empty leaves the choice to yt-dlp.
+    monkeypatch.setattr(settings, "ytdlp_player_clients", "")
+    assert clients(downloader._base_args("deno")) == []
+
+
+def test_botwall_wins_over_failed_n_challenge_of_the_fallback_client() -> None:
+    """Both can show up in one run; the bot wall is the retryable one."""
+    stderr = (
+        "WARNING: [youtube] BJIQvpRho4w: n challenge solving failed: Some formats may be missing.\n"
+        "ERROR: [youtube] BJIQvpRho4w: Sign in to confirm you\u2019re not a bot.\n"
+    )
+    assert downloader.classify_ytdlp_failure(stderr) == REASON_BOTWALL_TRANSIENT
 
 
 def test_download_audio_without_cookies_omits_cookies_flag(tmp_path, monkeypatch) -> None:
@@ -824,7 +848,7 @@ def test_download_audio_single_pass_invokes_ytdlp_once(
 
     def invoke(args, deadline):
         seen_calls.append(list(args))
-        assert args[args.index("-f") + 1] == "ba[abr<=?96]/ba/best[height<=360]/18"
+        assert args[args.index("-f") + 1] == "ba[abr<=?96]/ba/18/best[height<=360]"
         assert args[args.index("--max-filesize") + 1] == "1234"
         assert "--no-simulate" in args
         assert "--no-quiet" in args
@@ -1216,14 +1240,14 @@ def test_metrics_endpoint_exposes_transient_retry_counters(monkeypatch) -> None:
 def test_audio_format_selector_caps_bitrate_by_default(monkeypatch) -> None:
     """#527: the transcription download prefers a speech-sized audio stream."""
     monkeypatch.setattr(settings, "download_audio_max_abr_kbps", 96)
-    assert downloader.audio_format_selector() == "ba[abr<=?96]/ba/best[height<=360]/18"
-    assert downloader.audio_format_selector(64) == "ba[abr<=?64]/ba/best[height<=360]/18"
+    assert downloader.audio_format_selector() == "ba[abr<=?96]/ba/18/best[height<=360]"
+    assert downloader.audio_format_selector(64) == "ba[abr<=?64]/ba/18/best[height<=360]"
 
 
 @pytest.mark.parametrize("cap", [0, -1])
 def test_audio_format_selector_cap_disabled(monkeypatch, cap: int) -> None:
     monkeypatch.setattr(settings, "download_audio_max_abr_kbps", cap)
-    assert downloader.audio_format_selector() == "ba/best[height<=360]/18"
+    assert downloader.audio_format_selector() == "ba/18/best[height<=360]"
 
 
 def _pick(selector: str, formats: list[dict]) -> str:
@@ -1255,6 +1279,21 @@ def test_audio_format_selector_picks_speech_sized_youtube_stream() -> None:
     """With the default cap yt-dlp picks Opus ~70 kbps (250), not 251/140."""
     assert _pick(downloader.audio_format_selector(96), _YT_AUDIO) == "250"
     assert _pick(downloader.audio_format_selector(0), _YT_AUDIO) == "251"
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+def test_audio_format_selector_prefers_itag_18_without_audio_only_streams(vertical: bool) -> None:
+    """web_embedded serves muxed streams only; the small progressive 18 beats the HLS variants."""
+    sizes = {"91": 144, "92": 240, "93": 360, "18": 360, "94": 480, "96": 1080}
+    formats = [
+        {
+            "format_id": itag, "ext": "mp4", "acodec": "mp4a.40.2", "vcodec": "avc1",
+            "height": short * 16 // 9 if vertical else short,
+            "protocol": "https" if itag == "18" else "m3u8_native",
+        }
+        for itag, short in sizes.items()
+    ]
+    assert _pick(downloader.audio_format_selector(96), formats) == "18"
 
 
 def test_audio_format_selector_falls_back_when_only_high_bitrate_audio() -> None:

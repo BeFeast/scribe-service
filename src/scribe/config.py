@@ -587,6 +587,15 @@ class Settings(BaseSettings):
     # `--extractor-args "youtubepot-bgutilhttp:base_url=…"`.
     bgutil_pot_base_url: str = "http://scribe-pot:4416"
 
+    # yt-dlp YouTube player clients (`youtube:player_client`), comma-separated.
+    # 2026-12-23: yt-dlp 2026.12.12's default clients (tv_samsung, visionos) got
+    # "Sign in to confirm you're not a bot" for days on a flagged IP, while
+    # web_embedded still downloaded the same videos without cookies. It cannot
+    # play videos whose owner disabled embedding. Keep `default` first (#430) and
+    # drop the extra client once upstream defaults recover. Empty leaves the
+    # choice to yt-dlp.
+    ytdlp_player_clients: str = "default,web_embedded"
+
     # go.oklabs.uk shortener (Chhoto on Edgebox). api_url/api_key are env-driven
     # (never hardcode credentials); shortlink_base is the public resolver host.
     shortlink_base: str = "http://go.oklabs.uk"

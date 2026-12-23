@@ -10,9 +10,9 @@ window; (2) at the job level (#312), by accepting a per-job YouTube cookie
 blob that lifts age/sign-in/members gates; (3) via an optional bgutil
 PO-token provider (#309) — when configured, the provider base URL is
 forwarded as ``--extractor-args "youtubepot-bgutilhttp:base_url=…"`` so
-yt-dlp's default client chain can use PO tokens where they help. Player
-clients themselves are NOT pinned (#430): yt-dlp's defaults track YouTube's
-client churn; web clients use EJS + deno for JS challenges.
+yt-dlp's client chain can use PO tokens where they help. yt-dlp's default
+player clients always go first; ``settings.ytdlp_player_clients`` appends a
+fallback behind them. Web clients use EJS + deno for JS challenges.
 
 Failures are surfaced via :class:`DownloadError` with a typed ``reason``
 field so callers (worker, mobile UI #306) can branch on retryable vs
@@ -46,12 +46,12 @@ from scribe.pipeline.titles import normalize_title
 
 log = logging.getLogger("scribe.downloader")
 
-# Player-client selection is deliberately left to yt-dlp's defaults. The
-# June-2026 pinned list (mweb,web_safari,android_vr,web_embedded) combined
-# with bgutil PO tokens started drawing deterministic 403s on the signed
-# media URL (#430, 2026-08-11, jobs 500/502) while upstream defaults with
-# the same PO provider download fine — upstream tracks YouTube's client
-# churn faster than a hardcoded pin can.
+# Player clients come from settings.ytdlp_player_clients. Never drop `default`
+# from that list: a pin without it (mweb,web_safari,android_vr,web_embedded)
+# combined with bgutil PO tokens started drawing deterministic 403s on the
+# signed media URL (#430, 2026-08-11, jobs 500/502) while upstream defaults
+# downloaded fine — upstream tracks YouTube's client churn faster than a
+# hardcoded pin can.
 # Bot-wall (transient IP-reputation soft-ban). Tight enough to not collide
 # with the age-gate "Sign in to confirm your age" string.
 BOTWALL_RE = re.compile(
@@ -373,6 +373,9 @@ def _base_args(
     ]
     if sleep_requests_seconds and sleep_requests_seconds > 0:
         args += ["--sleep-requests", f"{sleep_requests_seconds:g}"]
+    player_clients = settings.ytdlp_player_clients.strip()
+    if player_clients:
+        args += ["--extractor-args", f"youtube:player_client={player_clients}"]
     if pot_base_url:
         # The bgutil-ytdlp-pot-provider plugin (#309) reads its provider
         # endpoint from this extractor arg; the plugin auto-loads from the
@@ -615,7 +618,10 @@ def _cookies_tempfile(blob: str | None):
             pass
 
 
-_FALLBACK_FORMATS = "ba/best[height<=360]/18"
+# web_embedded lists no audio-only streams, only muxed ones. YouTube's
+# progressive itag 18 goes before the HLS variants: it is much smaller than the
+# 360p one, and unlike `height<=360` it also matches vertical videos.
+_FALLBACK_FORMATS = "ba/18/best[height<=360]"
 
 
 def audio_format_selector(max_abr_kbps: int | None = None) -> str:
