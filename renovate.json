@@ -1,9 +1,19 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Renovate runs without a GitHub.com token, so everything that needs the GitHub.com API is done by hand: workflow actions, bun.lock and uv.lock, release notes. Docker, npm, PyPI and OSV checks stay on.",
+    "skipArtifactsUpdate is set for the whole repository, not per manager: Renovate ignores it on a grouped branch unless every update in the group has it. A PR that changes package.json or pyproject.toml needs its lock file refreshed by hand before merge."
+  ],
   "osvVulnerabilityAlerts": true,
+  "skipArtifactsUpdate": true,
+  "fetchChangeLogs": "off",
   "lockFileMaintenance": {
-    "enabled": true,
-    "schedule": ["before 6am on monday"]
+    "enabled": false,
+    "description": "Lock files are refreshed by hand: Renovate installs uv and bun from GitHub releases for this, and it runs without a GitHub.com token"
+  },
+  "github-actions": {
+    "enabled": false,
+    "description": "Actions in .github/workflows are checked by hand: their versions come from the GitHub.com API, and Renovate runs without a GitHub.com token"
   },
   "customManagers": [
     {
