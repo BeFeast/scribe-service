@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.32] - 2026-12-23
+
+_Bump: patch_
+
+- docs(agents): build-slot recipe with measured memory and docker only where needed (#578)
+
 ## [v0.34.31] - 2026-12-23
 
 _Bump: patch_
