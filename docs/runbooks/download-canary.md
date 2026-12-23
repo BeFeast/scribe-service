@@ -8,6 +8,10 @@ goes red the operator gets a Telegram alert that links to this page.
 Signal:
 
 - **Telegram**: `scribe yt-dlp download canary RED` (admin channel).
+  The first green run after a delivered RED alert sends one
+  `scribe yt-dlp download canary recovered (green)` with the time since the
+  first RED. The open episode is kept in the `app_config` row
+  `download_canary_red_episode`, so it survives a restart or deploy.
 - **Prometheus**: `scribe_download_canary_status == 0`, or
   `scribe_download_canary_last_success_timestamp_seconds` older than expected.
 - **Counter**: `scribe_download_canary_runs_total{outcome="fail"}` ticking.
@@ -42,7 +46,8 @@ deliberate edit in this file and `uv.lock`.
 
    This runs in a new process: its counters and gauges stay there and never
    reach the app `/metrics`, but a red result still sends the real Telegram
-   `canary RED` alert.
+   `canary RED` alert, and a green one closes an open RED episode and sends
+   its recovery alert.
 
 3. Classify:
    - **yt-dlp version regression** (a recent bump broke against YouTube).

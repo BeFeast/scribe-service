@@ -1,12 +1,77 @@
 """Tests for scribe.worker.download_canary."""
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
+
+from scribe.db.models import AppConfig
 from scribe.obs import metrics
 from scribe.pipeline.downloader import DownloadError, DownloadResult
 from scribe.worker import download_canary
+
+
+@pytest.fixture(autouse=True)
+def state_db(monkeypatch, tmp_path: Path):
+    """File-backed SQLite with only `app_config`: the state outlives a session."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'state.db'}")
+    AppConfig.__table__.create(engine)
+    factory = sessionmaker(engine, autoflush=False, expire_on_commit=False)
+    monkeypatch.setattr(download_canary, "SessionLocal", factory)
+    yield factory
+    engine.dispose()
+
+
+@pytest.fixture()
+def canary(monkeypatch):
+    """Drive the canary red/green on a fake clock; returns the captured alerts."""
+
+    class _Clock(datetime):
+        current = datetime(2026, 1, 1, 6, 40, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    class _Canary:
+        def __init__(self) -> None:
+            self.alerts: list[str] = []
+            self.delivered = True
+
+        def send(self, text: str) -> bool:
+            self.alerts.append(text)
+            return self.delivered
+
+        def advance(self, **delta) -> None:
+            _Clock.current += timedelta(**delta)
+
+        def red(self) -> None:
+            def boom(url, dest_dir, **_kw):
+                raise DownloadError("LOGIN_REQUIRED")
+
+            monkeypatch.setattr(download_canary, "download_audio", boom)
+            assert download_canary.run_download_canary("https://example/") is False
+
+        def green(self) -> None:
+            def ok(url, dest_dir, **_kw):
+                audio = Path(dest_dir) / "audio.m4a"
+                audio.write_bytes(b"xx")
+                return DownloadResult(
+                    audio_path=audio, title="t", video_id="v", duration_seconds=1
+                )
+
+            monkeypatch.setattr(download_canary, "download_audio", ok)
+            assert download_canary.run_download_canary("https://example/") is True
+
+    driver = _Canary()
+    monkeypatch.setattr(download_canary, "datetime", _Clock)
+    monkeypatch.setattr(download_canary, "send_admin_alert", driver.send)
+    return driver
 
 
 def _gauge(g) -> float:
@@ -177,3 +242,145 @@ def test_canary_loop_rechecks_after_red(monkeypatch):
     assert sleeps == [3_600, 86_400, 86_400]
     # The staleness alert is not repeated on the early recheck.
     assert len(freshness_calls) == 2
+
+
+def test_green_after_alerted_red_sends_one_recovery_since_first_red(canary, state_db):
+    canary.red()
+    canary.advance(hours=1, minutes=1)
+    canary.red()
+    assert len(canary.alerts) == 2
+    # Nothing about the episode lives in the process: it is all in the database.
+    with state_db() as session:
+        assert session.get(AppConfig, download_canary.RED_EPISODE_KEY) is not None
+
+    canary.advance(hours=2, minutes=10)
+    canary.green()
+    assert len(canary.alerts) == 3
+    assert "recovered" in canary.alerts[2]
+    assert "red for: 3h 11m (since 2026-01-01 06:40 UTC)" in canary.alerts[2]
+
+    canary.green()
+    assert len(canary.alerts) == 3
+
+
+def test_red_episode_survives_a_process_restart(canary, state_db):
+    with state_db() as session:  # written by the previous process
+        session.add(
+            AppConfig(
+                key=download_canary.RED_EPISODE_KEY,
+                value='{"since": "2025-12-30T05:40:00+00:00", "alerted": true}',
+            )
+        )
+        session.commit()
+    canary.green()
+    assert len(canary.alerts) == 1
+    assert "red for: 2d 1h 0m" in canary.alerts[0]
+
+
+def test_green_without_red_sends_nothing(canary):
+    canary.green()
+    canary.green()
+    assert canary.alerts == []
+
+
+def test_undelivered_red_alert_gets_no_recovery(canary):
+    canary.delivered = False
+    canary.red()
+    canary.delivered = True
+    canary.green()
+    assert len(canary.alerts) == 1  # only the RED attempt
+
+
+def test_recovery_counts_from_first_red_even_if_only_a_later_alert_was_delivered(canary):
+    canary.delivered = False
+    canary.red()
+    canary.advance(hours=1)
+    canary.delivered = True
+    canary.red()
+    canary.advance(hours=1)
+    canary.delivered = False
+    canary.red()  # a later undelivered alert does not undo the delivered one
+    canary.delivered = True
+    canary.green()
+    assert "red for: 2h 0m" in canary.alerts[-1]
+
+
+def test_new_episode_after_recovery_starts_its_own_clock(canary):
+    canary.red()
+    canary.advance(hours=5)
+    canary.green()
+    canary.advance(hours=5)
+    canary.red()
+    canary.advance(minutes=30)
+    canary.green()
+    assert len(canary.alerts) == 4
+    assert "red for: 30m" in canary.alerts[3]
+
+
+@pytest.mark.parametrize("raw", ["not json", "[]", "{}", '{"since": 5, "alerted": true}'])
+def test_unreadable_episode_state_is_dropped(canary, state_db, raw):
+    with state_db() as session:
+        session.add(AppConfig(key=download_canary.RED_EPISODE_KEY, value=raw))
+        session.commit()
+    canary.green()
+    assert canary.alerts == []
+    with state_db() as session:
+        assert session.get(AppConfig, download_canary.RED_EPISODE_KEY) is None
+
+
+def test_database_outage_never_raises_and_still_alerts_red(canary, monkeypatch):
+    def down():
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(download_canary, "SessionLocal", down)
+    canary.red()
+    canary.green()
+    assert len(canary.alerts) == 1
+    assert "RED" in canary.alerts[0]
+
+
+def test_red_episode_round_trip_on_postgres(canary, engine, monkeypatch):
+    """Row lock and DELETE ... RETURNING on the production database engine."""
+    factory = sessionmaker(engine, autoflush=False, expire_on_commit=False)
+    monkeypatch.setattr(download_canary, "SessionLocal", factory)
+    try:
+        canary.red()
+        canary.advance(hours=1)
+        canary.red()
+        canary.advance(hours=1)
+        canary.green()
+        canary.green()
+        assert len(canary.alerts) == 3
+        assert "red for: 2h 0m" in canary.alerts[2]
+    finally:
+        with factory() as session:
+            row = session.get(AppConfig, download_canary.RED_EPISODE_KEY)
+            if row is not None:
+                session.delete(row)
+                session.commit()
+
+
+def test_concurrent_first_red_insert_merges_into_the_episode(state_db, monkeypatch):
+    """A first RED that loses the insert race retries and merges, keeping the first RED time."""
+    first = datetime(2026, 1, 1, 6, 40, tzinfo=UTC)
+    real = download_canary._store_red_episode
+    calls = {"n": 0}
+
+    def racing(red_at, *, alerted):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # The other runner commits its row between our lookup and our
+            # insert, so our insert hits the primary key.
+            real(first, alerted=False)
+            raise IntegrityError("INSERT INTO app_config", {}, Exception("duplicate key"))
+        return real(red_at, alerted=alerted)
+
+    monkeypatch.setattr(download_canary, "_store_red_episode", racing)
+    download_canary._record_red_episode(first + timedelta(seconds=5), alerted=True)
+
+    assert calls["n"] == 2
+    with state_db() as session:
+        row = session.get(AppConfig, download_canary.RED_EPISODE_KEY)
+        since, alerted = download_canary._parse_red_episode(row.value)[:2]
+    assert since == first
+    assert alerted is True
