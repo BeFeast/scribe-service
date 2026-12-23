@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.29] - 2026-12-23
+
+_Bump: patch_
+
+- chore(deps): bump codex CLI to 0.179.0 and refresh the Python 3.12 base digest (#574)
+
 ## [v0.34.28] - 2026-12-23
 
 _Bump: patch_
