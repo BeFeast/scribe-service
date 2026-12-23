@@ -24,6 +24,12 @@
       "description": "Pin postgres major version to 18 to match production db-dev-postgres (18.1)"
     },
     {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["python"],
+      "allowedVersions": "<3.13",
+      "description": "Keep the runtime image on Python 3.12, the version CI tests; a new Python minor is a deliberate migration. Digest refreshes of 3.12 stay allowed"
+    },
+    {
       "matchDatasources": ["pypi"],
       "matchPackageNames": ["yt-dlp"],
       "enabled": false,

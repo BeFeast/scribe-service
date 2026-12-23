@@ -45,7 +45,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && deno --version
 
 # codex CLI — pinned; the summarizer depends on its exec flags and error wording.
-RUN npm install -g --no-audit --no-fund @openai/codex@0.179.0 \
+RUN npm install -g --no-audit --no-fund @openai/codex@0.180.0 \
     && codex --version
 
 # Python deps — install in two passes so the lockfile layer is cached even
