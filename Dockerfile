@@ -4,7 +4,7 @@
 # needs the local-pipeline tools (yt-dlp, ffmpeg, deno for EJS, codex CLI)
 # plus the scribe Python package.
 
-FROM oven/bun:1.4.5 AS spa-builder
+FROM oven/bun:1.5.0 AS spa-builder
 
 WORKDIR /app/web/spa
 COPY web/spa/package.json web/spa/bun.lock ./
