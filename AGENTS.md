@@ -23,6 +23,16 @@ Use `uv` for Python (`uv sync`, `uv run`, `uvx`) and `bun` for Node (`bun instal
 | SPA | `cd web/spa && bun install --frozen-lockfile && bun test tests && bun run build` | not measured locally |
 | Full CI | `.github/workflows/ci.yml` (all of the above, Postgres service) | 1.3–1.7 min (Forgejo runs 2026-11-12..20) |
 
+### Shared build queue (`build-slot`)
+
+Agents run checks through the shared `build-slot` queue, not on their own host. Ask for the memory that was measured and for Docker only where a step needs it. Without Docker the job also fits the smaller hosts.
+
+| Step | Queue flags | Why |
+|---|---|---|
+| Lint, unit tests, design checks | `--project py-light --mem 2` (no `--needs`) | Peak anon memory ≤1.8 GiB over three days of runs. Without `SCRIBE_TEST_DATABASE_URL` the DB tests skip (`tests/conftest.py`), so no Postgres or Docker is needed. |
+| Tests with Postgres | `--project py-light --mem 2 --needs docker` | A throwaway Postgres container; run `docker` with `-u "$(id -u):$(id -g)"`. |
+| Image build and in-image smoke | `--project py-light --needs docker` | `docker build` of the Dockerfile; keep the default memory reservation. |
+
 ## Merge gate
 
 - Required check: `ci / test (pull_request)` green on the PR head (not enforced by branch protection; do not merge red). Dependabot PRs also run `dependabot-auto-merge`.
