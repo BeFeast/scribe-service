@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.28] - 2026-12-23
+
+_Bump: patch_
+
+- chore(deps): bump uv to 0.14.0 and refresh uv.lock (#573)
+
 ## [v0.34.27] - 2026-12-23
 
 _Bump: patch_
