@@ -29,18 +29,31 @@ log = logging.getLogger("scribe.vast_budget")
 
 _MONTH_WINDOW_DAYS = 30
 
-# Hysteresis state for the predictive burn-rate alert (#355). The monitor
-# loop holds no per-cycle memory, so without a cooldown a sustained breach
-# would raise an alert every budget-check cycle. `_predictive_alert_state`
-# tracks (last_alerted_at, last_breach) so we only re-alert after the cooldown
-# window, and reset once the projection clears.
-_predictive_alert_state: dict[str, Any] = {"last_alerted_at": None, "last_breach": False}
+# Present in the label of every instance Scribe rents (whisper_client). The
+# Vast account is shared, so this is what tells our instances from others.
+SCRIBE_LABEL_MARKER = "-scribe-whisper-"
+
+# Consecutive breaching samples required before the predictive alert fires.
+# One sample cannot tell a short rental from a sustained burn (#580).
+_PREDICTIVE_ALERT_MIN_SAMPLES = 2
+
+# Debounce + hysteresis state for the predictive burn-rate alert (#355, #580).
+# The monitor loop holds no per-cycle memory, so without a cooldown a sustained
+# breach would raise an alert every budget-check cycle. `breach_samples` counts
+# consecutive breaching samples; (last_alerted_at, last_breach) limit re-alerts
+# to one per cooldown window. All of it resets once the projection clears.
+_predictive_alert_state: dict[str, Any] = {
+    "last_alerted_at": None,
+    "last_breach": False,
+    "breach_samples": 0,
+}
 
 
 def reset_predictive_alert_state() -> None:
-    """Clear the predictive-alert hysteresis state (for tests)."""
+    """Clear the predictive-alert debounce and hysteresis state."""
     _predictive_alert_state["last_alerted_at"] = None
     _predictive_alert_state["last_breach"] = False
+    _predictive_alert_state["breach_samples"] = 0
 
 
 @dataclass(frozen=True)
@@ -235,29 +248,35 @@ def check_vast_budget() -> BudgetCheck | None:
                 "burn_rate_usd_per_hour": round(check.burn_rate_usd_per_hour, 6),
                 "threshold_usd_per_hour": round(check.threshold_usd_per_hour, 6),
                 "instance_count": len(check.instances),
+                "top_instances": _instances_payload(_top_instances(check.instances)),
             },
         )
-    _check_predictive_breach(check.burn_rate_usd_per_hour)
+    # The cap counts only Scribe's own spend, so only Scribe's own instances
+    # may be projected against it. The anomaly check above stays account-wide.
+    _check_predictive_breach(
+        tuple(item for item in check.instances if SCRIBE_LABEL_MARKER in item.label)
+    )
     return check
 
 
-def _check_predictive_breach(burn_rate_usd_per_hour: float) -> BurnProjection | None:
-    """Project MTD burn against the monthly cap and alert when on track to
-    breach within the configured horizon (#355). Emits Prometheus gauges for
-    the projected breach time/hours and a Telegram admin alert.
+def _check_predictive_breach(scribe_instances: tuple[InstanceBurn, ...]) -> BurnProjection | None:
+    """Project the burn of Scribe's own instances against the monthly cap and
+    alert when on track to breach within the configured horizon (#355). Emits
+    Prometheus gauges for the projected breach time/hours and a Telegram admin
+    alert.
 
-    Hysteresis (`vast_budget_predictive_alert_cooldown_minutes`) prevents a
-    sustained breach from spamming an alert every budget-check cycle: we
-    alert on the not-breaching -> breaching transition, and at most once per
-    cooldown window while the breach persists. The state resets once the
-    projection clears so the next breach raises a fresh alert."""
+    The gauges follow every sample. The alert needs
+    `_PREDICTIVE_ALERT_MIN_SAMPLES` consecutive breaching samples (#580); a
+    failed sample neither confirms nor clears the streak. Hysteresis
+    (`vast_budget_predictive_alert_cooldown_minutes`) then allows at most one
+    alert per cooldown window while the breach persists. The state resets once
+    the projection clears so the next sustained breach raises a fresh alert."""
     cap = float(settings.vast_monthly_cap_usd)
     horizon_hours = max(1, settings.vast_budget_predictive_alert_horizon_days) * 24.0
     if cap <= 0:
         _set_projection_gauges(None, None)
-        # Cap disabled: clear hysteresis so a future cap re-enable raises fresh.
-        _predictive_alert_state["last_alerted_at"] = None
-        _predictive_alert_state["last_breach"] = False
+        # Cap disabled: clear the state so a future cap re-enable raises fresh.
+        reset_predictive_alert_state()
         return None
     try:
         with SessionLocal() as session:
@@ -268,33 +287,38 @@ def _check_predictive_breach(burn_rate_usd_per_hour: float) -> BurnProjection | 
     projection = project_monthly_breach(
         spent_usd=spent,
         cap_usd=cap,
-        burn_rate_usd_per_hour=burn_rate_usd_per_hour,
+        burn_rate_usd_per_hour=sum(item.total_usd_per_hour for item in scribe_instances),
         horizon_hours=horizon_hours,
     )
     _set_projection_gauges(
         projection.hours_to_breach,
         projection.projected_breach_at,
     )
-    if projection.will_breach:
-        _emit_predictive_alert(projection)
-    else:
-        # Projection cleared: reset hysteresis so the next breach raises fresh.
-        _predictive_alert_state["last_alerted_at"] = None
-        _predictive_alert_state["last_breach"] = False
+    sample = {
+        "spent_usd": round(projection.spent_usd, 6),
+        "cap_usd": round(projection.cap_usd, 6),
+        "remaining_usd": round(projection.remaining_usd, 6),
+        "burn_rate_usd_per_hour": round(projection.burn_rate_usd_per_hour, 6),
+        "hours_to_breach": (
+            round(projection.hours_to_breach, 2)
+            if projection.hours_to_breach is not None
+            else None
+        ),
+        "top_instances": _instances_payload(_top_instances(scribe_instances)),
+    }
+    if not projection.will_breach:
+        # Projection cleared: reset the state so the next breach raises fresh.
+        reset_predictive_alert_state()
+        log.info("vast burn projection sampled", extra=sample)
+        return projection
+    _predictive_alert_state["breach_samples"] += 1
+    if _predictive_alert_state["breach_samples"] < _PREDICTIVE_ALERT_MIN_SAMPLES:
         log.info(
-            "vast burn projection sampled",
-            extra={
-                "spent_usd": round(projection.spent_usd, 6),
-                "cap_usd": round(projection.cap_usd, 6),
-                "remaining_usd": round(projection.remaining_usd, 6),
-                "burn_rate_usd_per_hour": round(projection.burn_rate_usd_per_hour, 6),
-                "hours_to_breach": (
-                    round(projection.hours_to_breach, 2)
-                    if projection.hours_to_breach is not None
-                    else None
-                ),
-            },
+            "vast burn projection awaiting confirmation",
+            extra=sample | {"breach_samples": _predictive_alert_state["breach_samples"]},
         )
+        return projection
+    _emit_predictive_alert(projection, scribe_instances)
     return projection
 
 
@@ -311,7 +335,9 @@ def _set_projection_gauges(
         metrics.vast_burn_hours_to_cap.set(-1)
 
 
-def _emit_predictive_alert(projection: BurnProjection) -> None:
+def _emit_predictive_alert(
+    projection: BurnProjection, scribe_instances: tuple[InstanceBurn, ...]
+) -> None:
     assert projection.projected_breach_at is not None
     assert projection.hours_to_breach is not None
     now = dt.datetime.now(dt.UTC)
@@ -323,6 +349,8 @@ def _emit_predictive_alert(projection: BurnProjection) -> None:
     if was_breaching and last_alerted is not None and now - last_alerted < cooldown:
         return
     breach_utc = projection.projected_breach_at.strftime("%Y-%m-%d %H:%M UTC")
+    top = _top_instances(scribe_instances)
+    instance_lines = "".join(f"{line}\n" for line in _instance_lines(top))
     message = (
         "Scribe Vast.ai burn-rate breach projected\n"
         f"Spent: ${projection.spent_usd:.4f} / cap ${projection.cap_usd:.4f} "
@@ -330,6 +358,8 @@ def _emit_predictive_alert(projection: BurnProjection) -> None:
         f"Burn rate: ${projection.burn_rate_usd_per_hour:.4f}/hour\n"
         f"Projected breach: {breach_utc} "
         f"(in {projection.hours_to_breach:.1f} hours)\n"
+        f"Scribe instances: {len(scribe_instances)}\n"
+        f"{instance_lines}"
         "Tune SCRIBE_VAST_MONTHLY_CAP_USD or reduce concurrency to slow burn."
     )
     log.warning(
@@ -340,6 +370,8 @@ def _emit_predictive_alert(projection: BurnProjection) -> None:
             "burn_rate_usd_per_hour": round(projection.burn_rate_usd_per_hour, 6),
             "hours_to_breach": round(projection.hours_to_breach, 2),
             "projected_breach_at": breach_utc,
+            "instance_count": len(scribe_instances),
+            "top_instances": _instances_payload(top),
         },
     )
     try:
@@ -373,25 +405,41 @@ def _run_monitor(stop: threading.Event, interval_seconds: int) -> None:
         stop.wait(interval_seconds)
 
 
+def _top_instances(instances: tuple[InstanceBurn, ...]) -> list[InstanceBurn]:
+    return sorted(instances, key=lambda item: item.total_usd_per_hour, reverse=True)[:5]
+
+
+def _instances_payload(instances: list[InstanceBurn]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": item.id,
+            "label": item.label,
+            "status": item.status,
+            "compute_usd_per_hour": round(item.compute_usd_per_hour, 6),
+            "storage_usd_per_hour": round(item.storage_usd_per_hour, 6),
+            "total_usd_per_hour": round(item.total_usd_per_hour, 6),
+        }
+        for item in instances
+    ]
+
+
+def _instance_lines(instances: list[InstanceBurn]) -> list[str]:
+    return [
+        f"- {item.id} {item.label or '(no label)'} {item.status or 'unknown'} "
+        f"${item.total_usd_per_hour:.4f}/hour"
+        for item in instances
+    ]
+
+
 def _emit_anomaly(check: BudgetCheck) -> None:
-    top = sorted(check.instances, key=lambda item: item.total_usd_per_hour, reverse=True)[:5]
+    top = _top_instances(check.instances)
     payload = {
         "burn_rate_usd_per_hour": round(check.burn_rate_usd_per_hour, 6),
         "threshold_usd_per_hour": round(check.threshold_usd_per_hour, 6),
         "baseline_usd_per_hour": check.baseline_usd_per_hour,
         "alert_multiplier": check.alert_multiplier,
         "instance_count": len(check.instances),
-        "top_instances": [
-            {
-                "id": item.id,
-                "label": item.label,
-                "status": item.status,
-                "compute_usd_per_hour": round(item.compute_usd_per_hour, 6),
-                "storage_usd_per_hour": round(item.storage_usd_per_hour, 6),
-                "total_usd_per_hour": round(item.total_usd_per_hour, 6),
-            }
-            for item in top
-        ],
+        "top_instances": _instances_payload(top),
     }
     log.warning("vast burn rate anomaly", extra={"vast_budget": payload})
     send_admin_alert(_format_admin_alert(check, top))
@@ -407,11 +455,7 @@ def _format_admin_alert(check: BudgetCheck, top: list[InstanceBurn]) -> str:
     ]
     if top:
         lines.append("Top instances:")
-        lines.extend(
-            f"- {item.id} {item.label or '(no label)'} {item.status or 'unknown'} "
-            f"${item.total_usd_per_hour:.4f}/hour"
-            for item in top
-        )
+        lines.extend(_instance_lines(top))
     return "\n".join(lines)
 
 

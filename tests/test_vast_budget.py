@@ -344,6 +344,19 @@ class _FakeSession:
         return None
 
 
+def _scribe_burn(usd_per_hour: float) -> tuple[vast_budget.InstanceBurn, ...]:
+    return (
+        vast_budget.InstanceBurn(
+            id="501",
+            label="498a89b78308-scribe-whisper-20261224T010000Z",
+            status="running",
+            compute_usd_per_hour=usd_per_hour,
+            storage_usd_per_hour=0.0,
+            total_usd_per_hour=usd_per_hour,
+        ),
+    )
+
+
 def _wire_predictive_projection(monkeypatch, *, spent_usd: float) -> None:
     monkeypatch.setattr(vast_budget.settings, "vast_monthly_cap_usd", 15.0)
     monkeypatch.setattr(vast_budget.settings, "vast_budget_predictive_alert_horizon_days", 30)
@@ -359,7 +372,8 @@ def test_check_predictive_breach_sets_gauge_and_sends_alert(monkeypatch) -> None
     alerts: list[str] = []
     monkeypatch.setattr(vast_budget, "send_admin_alert", alerts.append)
 
-    projection = vast_budget._check_predictive_breach(0.5)
+    vast_budget._check_predictive_breach(_scribe_burn(0.5))
+    projection = vast_budget._check_predictive_breach(_scribe_burn(0.5))
 
     assert projection is not None
     assert projection.will_breach is True
@@ -380,7 +394,7 @@ def test_check_predictive_breach_no_alert_when_not_projected(monkeypatch) -> Non
     monkeypatch.setattr(vast_budget, "send_admin_alert", alerts.append)
 
     # 12 USD left, burning 0.01/hr -> 1200h to breach; horizon 24h -> no breach.
-    projection = vast_budget._check_predictive_breach(0.01)
+    projection = vast_budget._check_predictive_breach(_scribe_burn(0.01))
 
     assert projection is not None
     assert projection.will_breach is False
@@ -392,7 +406,7 @@ def test_check_predictive_breach_skipped_when_cap_disabled(monkeypatch) -> None:
     vast_budget.reset_predictive_alert_state()
     monkeypatch.setattr(vast_budget.settings, "vast_monthly_cap_usd", 0.0)
     monkeypatch.setattr(vast_budget, "SessionLocal", lambda: pytest.fail("must not open a session"))
-    assert vast_budget._check_predictive_breach(0.5) is None
+    assert vast_budget._check_predictive_breach(_scribe_burn(0.5)) is None
     assert metrics.gauge_value(metrics.vast_burn_projected_breach_timestamp_seconds) == -1
     assert metrics.gauge_value(metrics.vast_burn_hours_to_cap) == -1
 
@@ -405,43 +419,202 @@ def test_check_predictive_breach_cooldown_suppresses_repeat_alerts(monkeypatch) 
     alerts: list[str] = []
     monkeypatch.setattr(vast_budget, "send_admin_alert", alerts.append)
 
-    first = vast_budget._check_predictive_breach(0.5)
-    second = vast_budget._check_predictive_breach(0.5)
-
-    assert first is not None and first.will_breach is True
-    assert second is not None and second.will_breach is True
-    # Same cycle, same projection -> only the transition alert fires.
+    for _ in range(4):
+        projection = vast_budget._check_predictive_breach(_scribe_burn(0.5))
+        assert projection is not None and projection.will_breach is True
+    # Same sustained projection -> only the transition alert fires.
     assert len(alerts) == 1
 
     # After the cooldown elapses, a still-breaching projection re-alerts.
     vast_budget._predictive_alert_state["last_alerted_at"] = (
         dt.datetime.now(dt.UTC) - dt.timedelta(minutes=361)
     )
-    third = vast_budget._check_predictive_breach(0.5)
-    assert third is not None and third.will_breach is True
+    later = vast_budget._check_predictive_breach(_scribe_burn(0.5))
+    assert later is not None and later.will_breach is True
     assert len(alerts) == 2
 
 
 def test_check_predictive_breach_resets_when_projection_clears(monkeypatch) -> None:
-    """Once the projection clears, hysteresis resets so the next breach
-    raises a fresh alert immediately (not gated by the old cooldown)."""
+    """Once the projection clears, hysteresis resets so the next sustained
+    breach raises a fresh alert (not gated by the old cooldown)."""
     vast_budget.reset_predictive_alert_state()
     _wire_predictive_projection(monkeypatch, spent_usd=3.0)
     alerts: list[str] = []
     monkeypatch.setattr(vast_budget, "send_admin_alert", alerts.append)
 
-    assert vast_budget._check_predictive_breach(0.5).will_breach is True
+    vast_budget._check_predictive_breach(_scribe_burn(0.5))
+    assert vast_budget._check_predictive_breach(_scribe_burn(0.5)).will_breach is True
     assert len(alerts) == 1
 
     # Drop the burn rate so the projection clears (1200h > 24h horizon) by
     # shrinking the horizon to 1 day.
     monkeypatch.setattr(vast_budget.settings, "vast_budget_predictive_alert_horizon_days", 1)
-    cleared = vast_budget._check_predictive_breach(0.01)
+    cleared = vast_budget._check_predictive_breach(_scribe_burn(0.01))
     assert cleared is not None and cleared.will_breach is False
     assert len(alerts) == 1  # clearing does not alert
 
-    # A fresh breach within the old cooldown window raises immediately.
+    # A fresh breach within the old cooldown window is debounced from zero,
+    # then raises without waiting for the cooldown.
     monkeypatch.setattr(vast_budget.settings, "vast_budget_predictive_alert_horizon_days", 30)
-    again = vast_budget._check_predictive_breach(0.5)
+    vast_budget._check_predictive_breach(_scribe_burn(0.5))
+    assert len(alerts) == 1
+    again = vast_budget._check_predictive_breach(_scribe_burn(0.5))
     assert again is not None and again.will_breach is True
     assert len(alerts) == 2
+
+
+# --- Projection ownership and debounce (#580), driven through the monitor's
+# own entry point with mocked Vast inventory samples. ---
+
+_SCRIBE_LABEL = "498a89b78308-scribe-whisper-20261224T010000Z"
+
+
+def _instance(instance_id: int, label: str | None, usd_per_hour: float) -> dict:
+    return {
+        "id": instance_id,
+        "label": label,
+        "actual_status": "running",
+        "dph_base": usd_per_hour,
+        "storage_total_cost": 0.0,
+    }
+
+
+class _Sampler:
+    """Feeds one mocked inventory per `check_vast_budget()` call."""
+
+    def __init__(self, monkeypatch, *, spent_usd: float = 0.4166) -> None:
+        vast_budget.reset_predictive_alert_state()
+        _wire_predictive_projection(monkeypatch, spent_usd=spent_usd)
+        monkeypatch.setattr(vast_budget.settings, "vast_api_key", "fixture-key")
+        monkeypatch.setattr(vast_budget.settings, "vast_budget_baseline_usd_per_hour", 0.05)
+        monkeypatch.setattr(vast_budget.settings, "vast_budget_alert_multiplier", 5.0)
+        self.alerts: list[str] = []
+        self.logs: list[tuple[str, dict]] = []
+        self._inventory: list[dict] | Exception = []
+        monkeypatch.setattr(vast_budget, "fetch_instances", self._fetch)
+        monkeypatch.setattr(vast_budget, "send_admin_alert", self.alerts.append)
+        for level in ("info", "warning"):
+            monkeypatch.setattr(
+                vast_budget.log,
+                level,
+                lambda msg, *_a, **kw: self.logs.append((msg, kw.get("extra", {}))),
+            )
+
+    def _fetch(self, _api_key: str) -> list[dict]:
+        if isinstance(self._inventory, Exception):
+            raise self._inventory
+        return self._inventory
+
+    def sample(self, *instances: dict) -> None:
+        self._inventory = list(instances)
+        assert vast_budget.check_vast_budget() is not None
+
+    def sample_fails(self) -> None:
+        self._inventory = RuntimeError("Vast API unavailable")
+        with pytest.raises(RuntimeError):
+            vast_budget.check_vast_budget()
+
+    def extra(self, message: str) -> dict:
+        return next(extra for msg, extra in reversed(self.logs) if msg == message)
+
+
+@pytest.mark.parametrize("label", ["some-other-workload", "scribe-leak", "", None])
+def test_foreign_instance_never_triggers_cap_projection(monkeypatch, label) -> None:
+    """2026-12-24 PROD: a foreign $0.0483/h rental raised a false alert."""
+    sampler = _Sampler(monkeypatch)
+
+    sampler.sample()
+    for _ in range(3):
+        sampler.sample(_instance(601, label, 0.0483))
+
+    assert sampler.alerts == []
+    assert metrics.gauge_value(metrics.vast_burn_hours_to_cap) == -1
+    assert metrics.gauge_value(metrics.vast_burn_projected_breach_timestamp_seconds) == -1
+    # The account-wide sample still counts it and now says whose it is.
+    assert metrics.gauge_value(metrics.vast_burn_rate_usd_per_hour) == 0.0483
+    sampled = sampler.extra("vast burn rate sampled")
+    assert sampled["instance_count"] == 1
+    assert sampled["top_instances"][0]["id"] == "601"
+    assert sampled["top_instances"][0]["label"] == (label or "")
+
+
+def test_foreign_burn_still_raises_account_wide_anomaly(monkeypatch) -> None:
+    sampler = _Sampler(monkeypatch)
+
+    sampler.sample(_instance(602, "some-other-workload", 0.30))
+
+    assert len(sampler.alerts) == 1
+    assert "burn-rate anomaly" in sampler.alerts[0]
+    assert "602 some-other-workload" in sampler.alerts[0]
+
+
+def test_single_scribe_sample_does_not_alert(monkeypatch) -> None:
+    sampler = _Sampler(monkeypatch)
+
+    # Isolated rentals, each gone by the next sample, never add up to a streak.
+    for instance_id in (701, 702, 703):
+        sampler.sample(_instance(instance_id, _SCRIBE_LABEL, 0.0483))
+        sampler.sample()
+
+    assert sampler.alerts == []
+    pending = sampler.extra("vast burn projection awaiting confirmation")
+    assert pending["breach_samples"] == 1
+    assert pending["top_instances"][0]["id"] == "703"
+    assert pending["top_instances"][0]["label"] == _SCRIBE_LABEL
+
+
+def test_sustained_scribe_burn_alerts_once_and_names_the_instance(monkeypatch) -> None:
+    sampler = _Sampler(monkeypatch)
+    foreign = _instance(801, "some-other-workload", 0.10)
+    scribe = _instance(802, _SCRIBE_LABEL, 0.05)
+
+    sampler.sample(foreign, scribe)
+    assert sampler.alerts == []
+    for _ in range(4):
+        sampler.sample(foreign, scribe)
+
+    assert len(sampler.alerts) == 1
+    alert = sampler.alerts[0]
+    assert "burn-rate breach projected" in alert
+    assert f"802 {_SCRIBE_LABEL}" in alert
+    # Foreign spend is neither named nor added to the projected rate.
+    assert "801" not in alert
+    assert "Burn rate: $0.0500/hour" in alert
+    logged = sampler.extra("vast burn-rate breach projected")
+    assert [(i["id"], i["label"]) for i in logged["top_instances"]] == [("802", _SCRIBE_LABEL)]
+
+
+def test_failed_sample_neither_confirms_nor_clears_the_streak(monkeypatch) -> None:
+    sampler = _Sampler(monkeypatch)
+    scribe = _instance(901, _SCRIBE_LABEL, 0.05)
+
+    sampler.sample(scribe)
+    sampler.sample_fails()
+    assert sampler.alerts == []
+
+    sampler.sample(scribe)
+    assert len(sampler.alerts) == 1
+
+
+def test_monitor_loop_keeps_the_streak_across_cycles(monkeypatch) -> None:
+    """The real loop: an API failure is survived, a sustained burn alerts once."""
+    sampler = _Sampler(monkeypatch)
+    scribe = _instance(902, _SCRIBE_LABEL, 0.05)
+    cycles = iter([[scribe], RuntimeError("Vast API unavailable"), [scribe], [scribe]])
+    monkeypatch.setattr(vast_budget.log, "exception", lambda *_a, **_k: None)
+
+    class _Stop:
+        def __init__(self) -> None:
+            self.alerts_after_cycle: list[int] = []
+
+        def is_set(self) -> bool:
+            sampler._inventory = next(cycles, None)
+            return sampler._inventory is None
+
+        def wait(self, _seconds: float) -> None:
+            self.alerts_after_cycle.append(len(sampler.alerts))
+
+    stop = _Stop()
+    vast_budget._run_monitor(stop, 60)
+
+    assert stop.alerts_after_cycle == [0, 0, 1, 1]

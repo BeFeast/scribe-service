@@ -145,20 +145,21 @@ vast_burn_rate_usd_per_hour = Gauge(
 )
 
 # Predictive burn projection (#355). Unix epoch of the projected cap-breach
-# time at the current live burn rate, or -1 when no breach is projected.
+# time at the current live burn rate of Scribe's own instances, or -1 when no
+# breach is projected. The burn-rate gauge above is account-wide.
 vast_burn_projected_breach_timestamp_seconds = Gauge(
     "scribe_vast_burn_projected_breach_timestamp_seconds",
     "Unix epoch of the projected Vast monthly-cap breach at the current "
-    "live burn rate; -1 when no breach is projected.",
+    "live burn rate of Scribe instances; -1 when no breach is projected.",
 )
 vast_burn_projected_breach_timestamp_seconds.set(-1)
 
-# Hours remaining until the projected cap breach at the current burn rate,
+# Hours remaining until the projected cap breach at the same burn rate,
 # or -1 when no breach is projected. Lets alert rules fire on a horizon.
 vast_burn_hours_to_cap = Gauge(
     "scribe_vast_burn_hours_to_cap",
     "Hours until the rolling monthly Vast cap is breached at the current "
-    "live burn rate; -1 when no breach is projected.",
+    "live burn rate of Scribe instances; -1 when no breach is projected.",
 )
 vast_burn_hours_to_cap.set(-1)
 

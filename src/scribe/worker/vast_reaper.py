@@ -12,11 +12,10 @@ from scribe.db.session import SessionLocal
 from scribe.obs import metrics
 from scribe.pipeline.whisper_client import vast_api_request
 from scribe.worker.loop import reconcile_vast_reruns
-from scribe.worker.vast_budget import instance_burn
+from scribe.worker.vast_budget import SCRIBE_LABEL_MARKER, instance_burn
 
 log = logging.getLogger("scribe.worker.vast_reaper")
 
-SCRIBE_LABEL_MARKER = "-scribe-whisper-"
 _LABEL_TS_RE = re.compile(r"-scribe-whisper-(?P<ts>\d{8}T\d{6}Z)")
 # Billable Vast states that accrue cost even when not actively running.
 _BILLABLE_STATUSES = frozenset({"running", "loading", "starting", "restarting", "stopped"})

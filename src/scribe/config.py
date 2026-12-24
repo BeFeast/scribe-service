@@ -239,9 +239,10 @@ class Settings(BaseSettings):
     vast_budget_baseline_usd_per_hour: float = 0.05
     vast_budget_alert_multiplier: float = 5.0
     vast_budget_check_interval_seconds: int = 3600
-    # Predictive burn alert (#355). When the live burn rate is projected to
-    # breach the rolling monthly cap within this horizon (days), emit a
-    # Telegram alert + a Prometheus gauge with the projected breach time.
+    # Predictive burn alert (#355, #580). When the live burn rate of Scribe's
+    # own instances is projected to breach the rolling monthly cap within this
+    # horizon (days) on two consecutive samples, emit a Telegram alert. The
+    # Prometheus gauge with the projected breach time follows every sample.
     # `predictive_alert_cooldown_minutes` adds hysteresis so a sustained
     # breach raises at most one alert per cooldown window instead of firing
     # every budget-check cycle.
