@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.36] - 2026-12-24
+
+_Bump: patch_
+
+- ci: run the real FFmpeg tests and fail when the binaries are missing (#585)
+
 ## [v0.34.35] - 2026-12-24
 
 _Bump: patch_
