@@ -36,6 +36,8 @@ jobs:
       SCRIBE_SHORTLINK_API_URL: ""
       SCRIBE_SHORTLINK_API_KEY: ""
       SCRIBE_TEMP_DIR: /tmp/scribe-ci
+      # A missing ffmpeg/ffprobe fails pytest instead of skipping the media tests.
+      SCRIBE_TEST_REQUIRE_FFMPEG: "1"
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -75,6 +77,37 @@ jobs:
           fi
           rg --version
 
+      # Pinned static build, cached: the apt package pulls up to 145 MB of
+      # dependencies on every run. Release b6.1.1 ships FFmpeg 7.0.2 for linux-x64;
+      # the Dockerfile installs Debian's 5.1.x.
+      - name: Cache FFmpeg download
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ffmpeg-static
+          key: ffmpeg-static-b6.1.1-linux-x64
+
+      - name: Install FFmpeg
+        shell: bash
+        run: |
+          mkdir -p ~/.cache/ffmpeg-static ~/.local/ffmpeg-bin
+          cd ~/.cache/ffmpeg-static
+          cat > SHA256SUMS <<'EOF'
+          bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa  ffmpeg-linux-x64.gz
+          25d9b6ccb05e3d9de9e04e31e2506d8dd7f9f0418981965ac6df12e8d3afd067  ffprobe-linux-x64.gz
+          EOF
+          if ! sha256sum --check --status SHA256SUMS 2>/dev/null; then
+            base=https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
+            curl -fsSL --parallel --retry 3 --retry-all-errors --connect-timeout 20 \
+              --remote-name-all "${base}/ffmpeg-linux-x64.gz" "${base}/ffprobe-linux-x64.gz"
+          fi
+          sha256sum --check SHA256SUMS
+          for tool in ffmpeg ffprobe; do
+            gzip -dc "${tool}-linux-x64.gz" > ~/.local/ffmpeg-bin/"${tool}"
+            chmod +x ~/.local/ffmpeg-bin/"${tool}"
+            ~/.local/ffmpeg-bin/"${tool}" -version | sed -n 1p
+          done
+          echo "${HOME}/.local/ffmpeg-bin" >> "${GITHUB_PATH}"
+
       - name: Install uv
         uses: astral-sh/setup-uv@v6
         with:
@@ -111,6 +144,7 @@ jobs:
         run: uv run ruff check src tests
 
       - name: pytest
-        run: uv run pytest -q
+        # Verbose so the log names every test that ran or was skipped.
+        run: uv run pytest -v -rs
         env:
           SCRIBE_LOG_LEVEL: WARNING

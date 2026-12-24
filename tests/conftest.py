@@ -8,9 +8,21 @@ URL to a postgres service container.
 from __future__ import annotations
 
 import os
+import shutil
 import urllib.error
 
 import pytest
+
+
+def pytest_configure(config):
+    """Fail instead of skipping the real-media tests where FFmpeg is mandatory (CI)."""
+    if os.environ.get("SCRIBE_TEST_REQUIRE_FFMPEG") != "1":
+        return
+    missing = [name for name in ("ffmpeg", "ffprobe") if shutil.which(name) is None]
+    if missing:
+        raise pytest.UsageError(
+            f"SCRIBE_TEST_REQUIRE_FFMPEG=1 but not on PATH: {', '.join(missing)}"
+        )
 
 
 @pytest.fixture(autouse=True)
