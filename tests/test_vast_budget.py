@@ -3,10 +3,12 @@ from __future__ import annotations
 import datetime as dt
 import json
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import delete
 
+from scribe import alerts as admin_alerts
 from scribe.db.models import Job, JobStatus, Transcript
 from scribe.obs import metrics
 from scribe.pipeline.whisper_client import WhisperError
@@ -336,6 +338,16 @@ def test_project_monthly_breach_no_breach_when_cap_already_reached() -> None:
     assert projection.projected_breach_at is None
 
 
+def _delivering(alerts: list[str]):
+    """`send_admin_alert` stand-in that records the text and reports success."""
+
+    def send(text: str) -> bool:
+        alerts.append(text)
+        return True
+
+    return send
+
+
 class _FakeSession:
     def __enter__(self):
         return self
@@ -370,7 +382,7 @@ def test_check_predictive_breach_sets_gauge_and_sends_alert(monkeypatch) -> None
     vast_budget.reset_predictive_alert_state()
     _wire_predictive_projection(monkeypatch, spent_usd=3.0)
     alerts: list[str] = []
-    monkeypatch.setattr(vast_budget, "send_admin_alert", alerts.append)
+    monkeypatch.setattr(vast_budget, "send_admin_alert", _delivering(alerts))
 
     vast_budget._check_predictive_breach(_scribe_burn(0.5))
     projection = vast_budget._check_predictive_breach(_scribe_burn(0.5))
@@ -391,7 +403,7 @@ def test_check_predictive_breach_no_alert_when_not_projected(monkeypatch) -> Non
     monkeypatch.setattr(vast_budget, "SessionLocal", lambda: _FakeSession())
     monkeypatch.setattr(vast_budget, "monthly_vast_spend_usd", lambda session, **_kw: 3.0)
     alerts: list[str] = []
-    monkeypatch.setattr(vast_budget, "send_admin_alert", alerts.append)
+    monkeypatch.setattr(vast_budget, "send_admin_alert", _delivering(alerts))
 
     # 12 USD left, burning 0.01/hr -> 1200h to breach; horizon 24h -> no breach.
     projection = vast_budget._check_predictive_breach(_scribe_burn(0.01))
@@ -417,7 +429,7 @@ def test_check_predictive_breach_cooldown_suppresses_repeat_alerts(monkeypatch) 
     vast_budget.reset_predictive_alert_state()
     _wire_predictive_projection(monkeypatch, spent_usd=3.0)
     alerts: list[str] = []
-    monkeypatch.setattr(vast_budget, "send_admin_alert", alerts.append)
+    monkeypatch.setattr(vast_budget, "send_admin_alert", _delivering(alerts))
 
     for _ in range(4):
         projection = vast_budget._check_predictive_breach(_scribe_burn(0.5))
@@ -440,7 +452,7 @@ def test_check_predictive_breach_resets_when_projection_clears(monkeypatch) -> N
     vast_budget.reset_predictive_alert_state()
     _wire_predictive_projection(monkeypatch, spent_usd=3.0)
     alerts: list[str] = []
-    monkeypatch.setattr(vast_budget, "send_admin_alert", alerts.append)
+    monkeypatch.setattr(vast_budget, "send_admin_alert", _delivering(alerts))
 
     vast_budget._check_predictive_breach(_scribe_burn(0.5))
     assert vast_budget._check_predictive_breach(_scribe_burn(0.5)).will_breach is True
@@ -488,17 +500,23 @@ class _Sampler:
         monkeypatch.setattr(vast_budget.settings, "vast_api_key", "fixture-key")
         monkeypatch.setattr(vast_budget.settings, "vast_budget_baseline_usd_per_hour", 0.05)
         monkeypatch.setattr(vast_budget.settings, "vast_budget_alert_multiplier", 5.0)
+        monkeypatch.setattr(vast_budget.settings, "vast_budget_check_interval_seconds", 3600)
         self.alerts: list[str] = []
+        self.delivers = True
         self.logs: list[tuple[str, dict]] = []
         self._inventory: list[dict] | Exception = []
         monkeypatch.setattr(vast_budget, "fetch_instances", self._fetch)
-        monkeypatch.setattr(vast_budget, "send_admin_alert", self.alerts.append)
+        monkeypatch.setattr(vast_budget, "send_admin_alert", self._send)
         for level in ("info", "warning"):
             monkeypatch.setattr(
                 vast_budget.log,
                 level,
                 lambda msg, *_a, **kw: self.logs.append((msg, kw.get("extra", {}))),
             )
+
+    def _send(self, text: str) -> bool:
+        self.alerts.append(text)
+        return self.delivers
 
     def _fetch(self, _api_key: str) -> list[dict]:
         if isinstance(self._inventory, Exception):
@@ -618,3 +636,124 @@ def test_monitor_loop_keeps_the_streak_across_cycles(monkeypatch) -> None:
     vast_budget._run_monitor(stop, 60)
 
     assert stop.alerts_after_cycle == [0, 0, 1, 1]
+
+
+# --- Delivery-aware cooldown and streak age (#582) ---
+
+
+class _Clock:
+    """Replaces the module's `dt` so tests can move `datetime.now()`."""
+
+    def __init__(self, monkeypatch) -> None:
+        clock = self
+        self.now = dt.datetime(2026, 12, 24, 1, 0, tzinfo=dt.UTC)
+
+        class _Datetime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.now
+
+        monkeypatch.setattr(
+            vast_budget,
+            "dt",
+            SimpleNamespace(datetime=_Datetime, timedelta=dt.timedelta, UTC=dt.UTC),
+        )
+
+    def advance(self, *, hours: float) -> None:
+        self.now += dt.timedelta(hours=hours)
+
+
+def test_undelivered_alert_is_retried_until_delivered(monkeypatch) -> None:
+    clock = _Clock(monkeypatch)
+    sampler = _Sampler(monkeypatch)
+    scribe = _instance(903, _SCRIBE_LABEL, 0.05)
+    attempts: list[int] = []
+
+    # Hourly samples; delivery works only for the fourth and later ones.
+    for hour in range(11):
+        sampler.delivers = hour >= 3
+        sampler.sample(scribe)
+        attempts.append(len(sampler.alerts))
+        clock.advance(hours=1)
+
+    # Failed at 1 and 2, delivered at 3, quiet for the 6 h cooldown, again at 9.
+    assert attempts == [0, 1, 2, 3, 3, 3, 3, 3, 3, 4, 4]
+
+
+def test_unconfigured_channel_leaves_the_cooldown_unarmed(monkeypatch) -> None:
+    """Through the real `send_admin_alert`, which returns False without creds."""
+    sampler = _Sampler(monkeypatch)
+    monkeypatch.setattr(vast_budget, "send_admin_alert", admin_alerts.send_admin_alert)
+    monkeypatch.setattr(admin_alerts.settings, "admin_telegram_bot_token", "")
+    monkeypatch.setattr(admin_alerts.settings, "admin_telegram_chat_id", "")
+    monkeypatch.setattr(
+        admin_alerts.urllib.request, "urlopen", lambda *_a, **_k: pytest.fail("must not send")
+    )
+    scribe = _instance(904, _SCRIBE_LABEL, 0.05)
+
+    for _ in range(3):
+        sampler.sample(scribe)
+    breaches = [msg for msg, _ in sampler.logs if msg == "vast burn-rate breach projected"]
+    assert len(breaches) == 2
+
+    # Once the channel works, the next sample delivers.
+    monkeypatch.setattr(vast_budget, "send_admin_alert", sampler._send)
+    sampler.sample(scribe)
+    assert len(sampler.alerts) == 1
+
+
+def test_streak_restarts_after_a_long_outage(monkeypatch) -> None:
+    clock = _Clock(monkeypatch)
+    sampler = _Sampler(monkeypatch)
+    scribe = _instance(905, _SCRIBE_LABEL, 0.05)
+
+    sampler.sample(scribe)
+    for _ in range(4):
+        clock.advance(hours=1)
+        sampler.sample_fails()
+    clock.advance(hours=1)
+    sampler.sample(scribe)
+    assert sampler.alerts == []
+    assert sampler.extra("vast burn projection awaiting confirmation")["breach_samples"] == 1
+
+    clock.advance(hours=1)
+    sampler.sample(scribe)
+    assert len(sampler.alerts) == 1
+
+
+@pytest.mark.parametrize(("gap_hours", "alert_count"), [(2.0, 1), (2.5, 1), (2.6, 0)])
+def test_streak_age_limit_is_two_and_a_half_intervals(
+    monkeypatch, gap_hours, alert_count
+) -> None:
+    clock = _Clock(monkeypatch)
+    sampler = _Sampler(monkeypatch)
+    scribe = _instance(906, _SCRIBE_LABEL, 0.05)
+
+    sampler.sample(scribe)
+    clock.advance(hours=gap_hours)
+    sampler.sample(scribe)
+
+    assert len(sampler.alerts) == alert_count
+
+
+def test_db_error_neither_confirms_nor_clears_the_streak(monkeypatch) -> None:
+    clock = _Clock(monkeypatch)
+    sampler = _Sampler(monkeypatch)
+    scribe = _instance(907, _SCRIBE_LABEL, 0.05)
+    errors: list[str] = []
+    monkeypatch.setattr(vast_budget.log, "exception", lambda msg, *_a, **_k: errors.append(msg))
+
+    def db_down():
+        raise RuntimeError("DB unavailable")
+
+    sampler.sample(scribe)
+    clock.advance(hours=1)
+    monkeypatch.setattr(vast_budget, "SessionLocal", db_down)
+    sampler.sample(scribe)
+    assert errors == ["vast predictive burn projection failed: DB read error"]
+    assert sampler.alerts == []
+
+    clock.advance(hours=1)
+    monkeypatch.setattr(vast_budget, "SessionLocal", lambda: _FakeSession())
+    sampler.sample(scribe)
+    assert len(sampler.alerts) == 1

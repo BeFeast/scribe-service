@@ -37,15 +37,21 @@ SCRIBE_LABEL_MARKER = "-scribe-whisper-"
 # One sample cannot tell a short rental from a sustained burn (#580).
 _PREDICTIVE_ALERT_MIN_SAMPLES = 2
 
+# Longest gap between two breaching samples, in check intervals, that still
+# counts as consecutive (#582). It tolerates one failed sample, not an outage.
+_PREDICTIVE_ALERT_MAX_GAP_INTERVALS = 2.5
+
 # Debounce + hysteresis state for the predictive burn-rate alert (#355, #580).
 # The monitor loop holds no per-cycle memory, so without a cooldown a sustained
 # breach would raise an alert every budget-check cycle. `breach_samples` counts
-# consecutive breaching samples; (last_alerted_at, last_breach) limit re-alerts
-# to one per cooldown window. All of it resets once the projection clears.
+# consecutive breaching samples, the latest taken at `last_breach_sample_at`;
+# (last_alerted_at, last_breach) limit re-alerts to one per cooldown window
+# after a delivered alert. All of it resets once the projection clears.
 _predictive_alert_state: dict[str, Any] = {
     "last_alerted_at": None,
     "last_breach": False,
     "breach_samples": 0,
+    "last_breach_sample_at": None,
 }
 
 
@@ -54,6 +60,7 @@ def reset_predictive_alert_state() -> None:
     _predictive_alert_state["last_alerted_at"] = None
     _predictive_alert_state["last_breach"] = False
     _predictive_alert_state["breach_samples"] = 0
+    _predictive_alert_state["last_breach_sample_at"] = None
 
 
 @dataclass(frozen=True)
@@ -267,10 +274,13 @@ def _check_predictive_breach(scribe_instances: tuple[InstanceBurn, ...]) -> Burn
 
     The gauges follow every sample. The alert needs
     `_PREDICTIVE_ALERT_MIN_SAMPLES` consecutive breaching samples (#580); a
-    failed sample neither confirms nor clears the streak. Hysteresis
+    failed sample neither confirms nor clears the streak, but a gap longer than
+    `_PREDICTIVE_ALERT_MAX_GAP_INTERVALS` restarts it (#582). Hysteresis
     (`vast_budget_predictive_alert_cooldown_minutes`) then allows at most one
-    alert per cooldown window while the breach persists. The state resets once
-    the projection clears so the next sustained breach raises a fresh alert."""
+    delivered alert per cooldown window while the breach persists; an
+    undelivered one is retried on the next breaching sample. The state resets
+    once the projection clears so the next sustained breach raises a fresh
+    alert."""
     cap = float(settings.vast_monthly_cap_usd)
     horizon_hours = max(1, settings.vast_budget_predictive_alert_horizon_days) * 24.0
     if cap <= 0:
@@ -311,6 +321,14 @@ def _check_predictive_breach(scribe_instances: tuple[InstanceBurn, ...]) -> Burn
         reset_predictive_alert_state()
         log.info("vast burn projection sampled", extra=sample)
         return projection
+    now = dt.datetime.now(dt.UTC)
+    previous = _predictive_alert_state["last_breach_sample_at"]
+    max_gap = dt.timedelta(
+        seconds=_PREDICTIVE_ALERT_MAX_GAP_INTERVALS * _check_interval_seconds()
+    )
+    if previous is not None and now - previous > max_gap:
+        _predictive_alert_state["breach_samples"] = 0
+    _predictive_alert_state["last_breach_sample_at"] = now
     _predictive_alert_state["breach_samples"] += 1
     if _predictive_alert_state["breach_samples"] < _PREDICTIVE_ALERT_MIN_SAMPLES:
         log.info(
@@ -375,17 +393,25 @@ def _emit_predictive_alert(
         },
     )
     try:
-        send_admin_alert(message)
+        delivered = send_admin_alert(message)
     except Exception:
         log.exception("vast predictive burn admin alert failed")
+        return
+    if not delivered:
+        # send_admin_alert already logged why. Leave the cooldown as it was so
+        # the next breaching sample retries.
         return
     _predictive_alert_state["last_alerted_at"] = now
     _predictive_alert_state["last_breach"] = True
 
 
+def _check_interval_seconds(override: int | None = None) -> int:
+    return max(60, override or settings.vast_budget_check_interval_seconds)
+
+
 def start_budget_monitor(interval_seconds: int | None = None) -> tuple[threading.Thread, threading.Event]:
     stop = threading.Event()
-    interval = max(60, interval_seconds or settings.vast_budget_check_interval_seconds)
+    interval = _check_interval_seconds(interval_seconds)
     thread = threading.Thread(
         target=_run_monitor,
         args=(stop, interval),

@@ -244,7 +244,7 @@ class Settings(BaseSettings):
     # horizon (days) on two consecutive samples, emit a Telegram alert. The
     # Prometheus gauge with the projected breach time follows every sample.
     # `predictive_alert_cooldown_minutes` adds hysteresis so a sustained
-    # breach raises at most one alert per cooldown window instead of firing
+    # breach delivers at most one alert per cooldown window instead of firing
     # every budget-check cycle.
     vast_budget_predictive_alert_horizon_days: int = 30
     vast_budget_predictive_alert_cooldown_minutes: int = 360
