@@ -41,7 +41,7 @@ services:
       - db-dev-net
 
   infisical-agent:
-    image: infisical/cli:latest
+    image: infisical/cli:<version>@sha256:<digest>  # copy the pin from compose.yaml
     command: ["agent", "--config", "/etc/infisical/agent.yaml"]
     restart: unless-stopped
     volumes:

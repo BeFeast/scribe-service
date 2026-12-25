@@ -99,9 +99,20 @@ def test_compose_runs_infisical_agent_sidecar() -> None:
     mirrors that so it is the source of truth."""
     compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
     assert "infisical-agent:" in compose
-    assert "infisical/cli:latest" in compose
+    assert "image: infisical/cli:" in compose
     assert "scribe-secrets:/secrets:ro" in compose
     assert "scribe-secrets:/secrets" in compose
+
+
+def test_compose_infisical_agent_image_is_pinned() -> None:
+    """#449: the secrets sidecar must not change version on `docker compose pull`."""
+    compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+    service = re.search(r"^  infisical-agent:\n((?:(?: {4}.*)?\n)+)", compose, re.MULTILINE)
+    assert service, "compose.yaml must define the infisical-agent service"
+    images = re.findall(r"^    image:\s*(\S+)", service.group(1), re.MULTILINE)
+
+    assert len(images) == 1
+    assert re.fullmatch(r"infisical/cli:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", images[0])
 
 
 def test_compose_pins_project_subnet_and_external_db_dev_net() -> None:
