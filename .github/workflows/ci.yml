@@ -81,7 +81,7 @@ jobs:
       # dependencies on every run. Release b6.1.1 ships FFmpeg 7.0.2 for linux-x64;
       # the Dockerfile installs Debian's 5.1.x.
       - name: Cache FFmpeg download
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ffmpeg-static
           key: ffmpeg-static-b6.1.1-linux-x64
