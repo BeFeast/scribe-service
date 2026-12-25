@@ -54,6 +54,18 @@ def test_dockerfile_node_is_pinned_from_official_image() -> None:
     assert "nodesource" not in dockerfile
 
 
+def test_dockerfile_deno_is_pinned_from_official_image() -> None:
+    """deno must stay visible to dependency checks, not come from install.sh."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    copies = re.findall(
+        r"^COPY --from=(denoland/deno:\S+) /deno /usr/local/bin/deno$", dockerfile, re.MULTILINE
+    )
+
+    assert len(copies) == 1
+    assert re.fullmatch(r"denoland/deno:bin-\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", copies[0])
+    assert "deno.land/install.sh" not in dockerfile
+
+
 def test_dockerfile_codex_auth_path_matches_non_root_home() -> None:
     """#348: codex auth volume now mounts under the non-root user's home."""
     compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
