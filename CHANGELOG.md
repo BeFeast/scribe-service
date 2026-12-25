@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.38] - 2026-12-25
+
+_Bump: patch_
+
+- ci: upgrade setup-uv to v10.4.2 (#587)
+
 ## [v0.34.37] - 2026-12-24
 
 _Bump: patch_
