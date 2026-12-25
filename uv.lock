@@ -1338,7 +1338,7 @@ wheels = [
 
 [[package]]
 name = "scribe"
-version = "0.34.39"
+version = "0.34.40"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

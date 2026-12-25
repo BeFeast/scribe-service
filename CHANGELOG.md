@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.40] - 2026-12-25
+
+_Bump: patch_
+
+- chore(deps): update @vitejs/plugin-react to 6.4.0 (#589)
+
 ## [v0.34.39] - 2026-12-25
 
 _Bump: patch_
