@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.47] - 2026-12-25
+
+_Bump: patch_
+
+- Bump package version in `pyproject.toml` and `uv.lock` for Node 24 LTS runtime release (#594)
+
 ## [v0.34.46] - 2026-12-25
 
 _Bump: patch_
