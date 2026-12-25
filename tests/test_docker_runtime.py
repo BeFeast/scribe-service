@@ -43,6 +43,17 @@ def test_dockerfile_runs_as_non_root() -> None:
     assert chown_step < user_step < expose_step
 
 
+def test_dockerfile_node_is_pinned_from_official_image() -> None:
+    """Node must stay visible to dependency checks, not come from an apt script."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    refs = re.findall(r"^COPY --from=(node:\S+)", dockerfile, re.MULTILINE)
+
+    assert len(refs) == 2  # node binary and npm
+    assert len(set(refs)) == 1, "node and npm must come from the same image"
+    assert re.fullmatch(r"node:\d+\.\d+\.\d+-bookworm-slim@sha256:[0-9a-f]{64}", refs[0])
+    assert "nodesource" not in dockerfile
+
+
 def test_dockerfile_codex_auth_path_matches_non_root_home() -> None:
     """#348: codex auth volume now mounts under the non-root user's home."""
     compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")

@@ -13,7 +13,7 @@ COPY web/spa ./
 RUN bun run build
 
 
-# When updating the Python base or uv image below, run
+# When updating the Python base, Node or uv image below, run
 # `docker buildx imagetools inspect <image:tag>` and copy the top-level
 # index digest. Verify that it includes linux/amd64 and linux/arm64.
 FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
@@ -32,16 +32,20 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # System deps:
 #  - ffmpeg: local audio normalisation (16k mono WAV) before shipping to Vast
 #  - openssh-client: scp/ssh into the Vast instance for transcription
-#  - ca-certificates, curl, unzip, gnupg: for installing deno + node + codex
+#  - ca-certificates, curl, unzip: for installing deno
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ffmpeg ca-certificates curl unzip gnupg openssh-client \
+      ffmpeg ca-certificates curl unzip openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
-# Node 20 (for codex CLI) + deno (yt-dlp player JS extractor).
-RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -y \
+# Node LTS (for codex CLI), copied from the official image so the version is
+# pinned and dependency checks can see it.
+COPY --from=node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && node --version && npm --version
+
+# deno (yt-dlp player JS extractor).
+RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -y \
     && deno --version
 
 # codex CLI — pinned; the summarizer depends on its exec flags and error wording.
