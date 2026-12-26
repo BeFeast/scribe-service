@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.53] - 2026-12-26
+
+_Bump: patch_
+
+- chore(deps): update psycopg to 3.3.11 (#600)
+
 ## [v0.34.52] - 2026-12-26
 
 _Bump: patch_
