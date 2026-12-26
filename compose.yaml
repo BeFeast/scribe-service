@@ -129,7 +129,7 @@ services:
     # reviewed change with /secrets/scribe.env rendering checked, not a side
     # effect of `docker compose pull`. The tag keeps it visible to Renovate;
     # the digest is the multi-arch index (amd64 + arm64).
-    image: infisical/cli:0.43.88@sha256:ae0affe93756eb71efe6291e95734e25053cc028537d8f41b0b4a462143c6067
+    image: infisical/cli:0.46.4@sha256:345abdf77117224805fea9e229ee503132921297c1b498d940f65f38c041ac02
     restart: unless-stopped
     command: ["agent", "--config", "/etc/infisical/agent.yaml"]
     volumes:
