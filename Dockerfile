@@ -34,14 +34,15 @@ ENV DEBIAN_FRONTEND=noninteractive \
 #  - openssh-client: scp/ssh into the Vast instance for transcription
 #  - ca-certificates: TLS roots for outbound HTTPS
 #  - curl: container HEALTHCHECK
+#  - libatomic1: libatomic.so.1, required by the Node 26 binary copied below
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ffmpeg ca-certificates curl openssh-client \
+      ffmpeg ca-certificates curl openssh-client libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Node LTS (for codex CLI), copied from the official image so the version is
 # pinned and dependency checks can see it.
-COPY --from=node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 /usr/local/bin/node /usr/local/bin/node
-COPY --from=node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+COPY --from=node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && node --version && npm --version
 

@@ -54,6 +54,17 @@ def test_dockerfile_node_is_pinned_from_official_image() -> None:
     assert "nodesource" not in dockerfile
 
 
+def test_dockerfile_installs_libatomic_for_node_26() -> None:
+    """#449: only the node binary is copied, so its shared libraries come from apt."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    node = re.search(r"^COPY --from=node:(\d+)\.", dockerfile, re.MULTILINE)
+    apt = re.search(r"apt-get install (.+?)&&", dockerfile, re.DOTALL)
+
+    assert node and apt
+    if int(node.group(1)) >= 26:
+        assert "libatomic1" in apt.group(1).split()
+
+
 def test_dockerfile_deno_is_pinned_from_official_image() -> None:
     """deno must stay visible to dependency checks, not come from install.sh."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
