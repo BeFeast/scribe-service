@@ -66,6 +66,15 @@ def test_dockerfile_deno_is_pinned_from_official_image() -> None:
     assert "deno.land/install.sh" not in dockerfile
 
 
+def test_backup_dockerfile_postgres_base_is_pinned() -> None:
+    """#449: the backup image must get the same pg_dump on every rebuild."""
+    dockerfile = (REPO_ROOT / "docker/backups/Dockerfile").read_text(encoding="utf-8")
+    bases = re.findall(r"^FROM\s+(.+?)\s*$", dockerfile, re.MULTILINE)
+
+    assert len(bases) == 1
+    assert re.fullmatch(r"postgres:18\.\d+-alpine@sha256:[0-9a-f]{64}", bases[0])
+
+
 def test_dockerfile_codex_auth_path_matches_non_root_home() -> None:
     """#348: codex auth volume now mounts under the non-root user's home."""
     compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")

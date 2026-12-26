@@ -6,10 +6,13 @@
 #   3. prunes anything in /backups older than $RETENTION_DAYS (default 30)
 #
 # Reads SCRIBE_DATABASE_URL + SCRIBE_BASE_URL from env. Keep this image
-# tiny: postgres:18-alpine already has pg_dump 18 + libc + tzdata; add
+# tiny: the postgres 18 alpine image already has pg_dump 18 + libc + tzdata; add
 # only the few extras we need (cron, bash, jq, curl, tini, findutils).
 
-FROM postgres:18-alpine
+# When updating the base image below, run
+# `docker buildx imagetools inspect <image:tag>` and copy the top-level
+# index digest. Verify that it includes linux/amd64 and linux/arm64.
+FROM postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
 
 ENV TZ=UTC \
     RETENTION_DAYS=30 \
@@ -34,7 +37,7 @@ RUN chmod +x /usr/local/bin/scribe-backup /usr/local/bin/entrypoint.sh \
     && crontab /etc/cron.d/scribe-backup \
     && rm /etc/cron.d/scribe-backup
 
-# The postgres:18-alpine base sets USER postgres for its own entrypoint —
+# The postgres alpine base sets USER postgres for its own entrypoint —
 # we don't want that; cron + write to /backups need root inside this image.
 USER root
 
