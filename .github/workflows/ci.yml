@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.server_url == 'https://git.oklabs.uk' && 'light' || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:18-alpine
