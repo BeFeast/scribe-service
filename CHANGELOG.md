@@ -4,6 +4,15 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.56] - 2026-12-28
+
+_Bump: patch_
+
+- chore(deps): update fastapi to 0.168.5 (#605)
+- ci: revert Forgejo CI test job back to ubuntu-latest
+- ci: match non-github server_url for Forgejo light runner
+- ci: route Forgejo CI test job to light runner
+
 ## [v0.34.55] - 2026-12-28
 
 _Bump: patch_
