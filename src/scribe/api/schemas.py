@@ -256,11 +256,21 @@ class TranscriptFull(TranscriptBrief):
     media_error: str | None = None
 
 
+class TranscriptSegmentWord(BaseModel):
+    start: float | None
+    end: float | None
+    text: str
+    type: str  # "word" | "audio_event"
+
+
 class TranscriptSegment(BaseModel):
     start: float
     end: float
     text: str
     speaker: str | None = None
+    words: list[TranscriptSegmentWord] | None = Field(
+        default=None, exclude_if=lambda words: words is None
+    )
 
 
 class TranscriptSegments(BaseModel):

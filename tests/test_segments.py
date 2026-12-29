@@ -5,9 +5,11 @@ from scribe.pipeline.segments import (
     format_timestamp,
     render_timestamped_text,
     replace_transcript_body,
+    segments_for_api,
     segments_from_payload,
     segments_from_words,
     speaker_count,
+    words_match_segment_text,
 )
 
 
@@ -48,11 +50,38 @@ def test_words_split_on_speaker_and_pause() -> None:
         SP, _word("four", 3.4, 3.8),
         _word("Hi", 4.0, 4.2, "speaker_1"),
     ]
-    assert segments_from_words(words) == [
-        {"start": 0.0, "end": 0.8, "text": "One two.", "speaker": "speaker_0"},
-        {"start": 3.0, "end": 3.8, "text": "Three four", "speaker": "speaker_0"},
-        {"start": 4.0, "end": 4.2, "text": "Hi", "speaker": "speaker_1"},
+    segments = segments_from_words(words)
+    assert segments == [
+        {
+            "start": 0.0,
+            "end": 0.8,
+            "text": "One two.",
+            "speaker": "speaker_0",
+            "words": [
+                {"start": 0.0, "end": 0.3, "text": "One", "type": "word"},
+                {"start": 0.4, "end": 0.8, "text": "two.", "type": "word"},
+            ],
+        },
+        {
+            "start": 3.0,
+            "end": 3.8,
+            "text": "Three four",
+            "speaker": "speaker_0",
+            "words": [
+                {"start": 3.0, "end": 3.3, "text": "Three", "type": "word"},
+                {"start": 3.4, "end": 3.8, "text": "four", "type": "word"},
+            ],
+        },
+        {
+            "start": 4.0,
+            "end": 4.2,
+            "text": "Hi",
+            "speaker": "speaker_1",
+            "words": [{"start": 4.0, "end": 4.2, "text": "Hi", "type": "word"}],
+        },
     ]
+    for seg in segments:
+        assert words_match_segment_text(seg["words"], seg["text"])
 
 
 def test_words_split_at_sentence_end_after_soft_limit() -> None:
@@ -70,7 +99,14 @@ def test_words_split_at_sentence_end_after_soft_limit() -> None:
 
 def test_words_without_speaker_have_no_speaker_key() -> None:
     words = [{"text": "Hi", "start": 0.0, "end": 0.5, "type": "word"}]
-    assert segments_from_words(words, offset=10.0) == [{"start": 10.0, "end": 10.5, "text": "Hi"}]
+    assert segments_from_words(words, offset=10.0) == [
+        {
+            "start": 10.0,
+            "end": 10.5,
+            "text": "Hi",
+            "words": [{"start": 10.0, "end": 10.5, "text": "Hi", "type": "word"}],
+        }
+    ]
     assert segments_from_words(None) == []
 
 
@@ -126,6 +162,19 @@ def test_offset_changes_only_timestamps() -> None:
         assert b["end"] == round(a["end"] + 120.0, 2)
 
 
+def test_trailing_untimed_words_attach_to_last_segment() -> None:
+    words = [
+        _word("one", 0.0, 0.5), SP,
+        {"text": "tail", "start": None, "end": None, "type": "word"}, SP,
+    ]
+    segments = segments_from_words(words)
+    assert len(segments) == 1
+    assert segments[0]["text"] == "one tail"
+    assert words_match_segment_text(segments[0]["words"], segments[0]["text"])
+    assert segments[0]["words"][-1]["text"] == "tail"
+    assert segments[0]["words"][-1]["start"] is None
+
+
 def test_untimed_words_keep_their_text() -> None:
     words = [
         {"text": "lead", "start": None, "end": None, "type": "word"}, SP,
@@ -133,9 +182,43 @@ def test_untimed_words_keep_their_text() -> None:
         {"text": "middle", "start": None, "end": None, "type": "word"}, SP,
         _word("two", 1.5, 1.8),
     ]
-    assert segments_from_words(words) == [
-        {"start": 1.0, "end": 1.8, "text": "lead one middle two", "speaker": "speaker_0"},
+    segments = segments_from_words(words)
+    assert segments[0]["text"] == "lead one middle two"
+    assert words_match_segment_text(segments[0]["words"], segments[0]["text"])
+    assert segments[0]["words"][0]["start"] is None
+    assert segments[0]["words"][0]["end"] is None
+
+
+def test_words_match_segment_text_without_spaces_and_punctuation() -> None:
+    words = [
+        {"text": "你", "type": "word"},
+        {"text": "好", "type": "word"},
+        {"text": "！", "type": "word"},
     ]
+    text = "你好！"
+    assert words_match_segment_text(words, text)
+    words_punct = [
+        {"text": "Wait", "type": "word"},
+        {"text": "—", "type": "word"},
+        {"text": "go.", "type": "word"},
+    ]
+    assert words_match_segment_text(words_punct, "Wait—go.")
+    assert not words_match_segment_text([{"text": "ab", "type": "word"}], "a b")
+
+
+def test_segments_for_api_strips_words_by_default() -> None:
+    stored = [{"start": 0.0, "end": 1.0, "text": "Hi", "words": [{"text": "Hi", "type": "word"}]}]
+    assert segments_for_api(stored, include_words=False)[0] == {"start": 0.0, "end": 1.0, "text": "Hi"}
+    assert "words" in segments_for_api(stored, include_words=True)[0]
+
+
+def test_segments_from_words_invariant_on_all_fixtures() -> None:
+    words = [
+        _word("One", 0.0, 0.3), SP, _word("two.", 0.4, 0.8),
+        _word("[music   playing]", 2.0, 5.0, kind="audio_event"),
+    ]
+    for seg in segments_from_words(words):
+        assert words_match_segment_text(seg.get("words", []), seg["text"])
 
 
 def test_covers_text() -> None:

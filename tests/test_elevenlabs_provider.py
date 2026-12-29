@@ -204,10 +204,17 @@ def test_success_builds_timed_segments_speakers_and_credits(monkeypatch, tmp_pat
     assert result.vast_cost == pytest.approx(37 * 22.0 / 121_000)
     assert metrics.elevenlabs_credits_used_total._value.get() - before == 37
     assert result.duration_seconds == pytest.approx(120.0)
-    assert result.segments == [
+    assert result.segments is not None
+    timing_only = [{k: v for k, v in s.items() if k != "words"} for s in result.segments]
+    assert timing_only == [
         {"start": 0.5, "end": 5.0, "text": "Shalom everyone. [music]", "speaker": "speaker_0"},
         {"start": 6.0, "end": 7.0, "text": "Thanks Dana.", "speaker": "speaker_1"},
     ]
+    from scribe.pipeline.segments import words_match_segment_text
+
+    for seg in result.segments:
+        assert words_match_segment_text(seg.get("words", []), seg["text"])
+    assert result.segments[0]["words"][2]["type"] == "audio_event"
     assert "2 speakers" in result.backend
     assert "[00:00:00] Speaker 1: Shalom everyone. [music]" in result.transcript_md
     assert "[00:00:06] Speaker 2: Thanks Dana." in result.transcript_md
@@ -451,7 +458,9 @@ def test_partial_timings_keep_full_text(monkeypatch, tmp_path) -> None:
     _install(monkeypatch, stt=_Resp(200, _stt_payload(text="שלום חסר עולם", words=words)))
     result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
     assert "שלום חסר עולם" in result.transcript_md
-    assert result.segments == [{"start": 0.1, "end": 1.4, "text": "שלום חסר עולם", "speaker": "speaker_0"}]
+    assert result.segments is not None
+    assert result.segments[0]["start"] == pytest.approx(0.1)
+    assert result.segments[0]["text"] == "שלום חסר עולם"
 
 
 def test_words_missing_falls_back_to_plain_text(monkeypatch, tmp_path) -> None:

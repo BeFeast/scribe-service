@@ -110,7 +110,7 @@ That is more than seven days of local journal capacity for scribe output.
 | `GET` | `/transcripts` | List, paginated |
 | `GET` | `/transcripts/{id}/summary.md` | Raw summary Markdown |
 | `GET` | `/transcripts/{id}/transcript.md` | Raw transcript Markdown |
-| `GET` | `/transcripts/{id}/segments.json` | Timed segments `{start, end, text, speaker?}` in seconds; `404` for rows without timings |
+| `GET` | `/transcripts/{id}/segments.json` | Timed segments `{start, end, text, speaker?}` in seconds; optional `?include=words` adds `words` per segment when stored; `404` for rows without timings |
 | `GET` | `/api/prompts` | List summarizer prompt versions and the active version |
 | `GET` | `/api/prompts/{version}` | Raw prompt Markdown for `v1`, `v2`, or `v3` |
 | `POST` | `/api/prompts/{version}` | Atomically replace a prompt version body |

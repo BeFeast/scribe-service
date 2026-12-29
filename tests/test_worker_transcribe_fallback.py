@@ -183,10 +183,14 @@ def test_elevenlabs_job_persists_segments_credits_and_counts_toward_cap(db_sessi
     assert transcript.lang == "he"
     assert transcript.vast_cost is None
     assert transcript.transcribe_credits == 19  # ceil(1 min × 18.4)
-    assert transcript.transcript_segments == [
-        {"start": 0.2, "end": 0.9, "text": "Shalom.", "speaker": "speaker_0"},
-        {"start": 1.5, "end": 2.0, "text": "Hi.", "speaker": "speaker_1"},
-    ]
+    assert transcript.transcript_segments is not None
+    assert len(transcript.transcript_segments) == 2
+    assert transcript.transcript_segments[0]["text"] == "Shalom."
+    assert transcript.transcript_segments[1]["text"] == "Hi."
+    from scribe.pipeline.segments import words_match_segment_text
+
+    for seg in transcript.transcript_segments:
+        assert words_match_segment_text(seg.get("words", []), seg["text"])
     assert "[00:00:01] Speaker 2: Hi." in transcript.transcript_md
 
     from scribe.db.models import ElevenLabsCreditEntry

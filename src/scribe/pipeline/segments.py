@@ -26,9 +26,11 @@ __all__ = [
     "offset_segments",
     "render_timestamped_text",
     "replace_transcript_body",
+    "segments_for_api",
     "segments_from_payload",
     "segments_from_words",
     "speaker_count",
+    "words_match_segment_text",
 ]
 
 _SENTENCE_END = re.compile(r"[.!?…。？！]['\"»)\]]*$")
@@ -95,6 +97,47 @@ def offset_segments(segments: Iterable[dict], offset: float) -> list[dict]:
     ]
 
 
+def _api_word(
+    text: str, kind: str, start: float | None, end: float | None, offset: float
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "text": re.sub(r"\s+", " ", text).strip(),
+        "type": "audio_event" if kind == "audio_event" else "word",
+    }
+    if start is not None and end is not None:
+        entry["start"] = round(start + offset, 2)
+        entry["end"] = round(max(end, start) + offset, 2)
+    else:
+        entry["start"] = None
+        entry["end"] = None
+    return entry
+
+
+def words_match_segment_text(words: Iterable[Mapping[str, Any]], segment_text: str) -> bool:
+    """True when each word's ``text`` appears in ``segment_text`` in order."""
+    pos = 0
+    for word in words:
+        text = str(word.get("text") or "")
+        if not text:
+            continue
+        idx = segment_text.find(text, pos)
+        if idx < 0:
+            return False
+        pos = idx + len(text)
+    return True
+
+
+def segments_for_api(segments: Iterable[dict], *, include_words: bool) -> list[dict]:
+    """Drop stored ``words`` unless the client asked for them."""
+    out: list[dict] = []
+    for seg in segments:
+        row = {k: v for k, v in seg.items() if k != "words"}
+        if include_words and seg.get("words"):
+            row["words"] = seg["words"]
+        out.append(row)
+    return out
+
+
 def segments_from_words(
     words: Any, *, offset: float = 0.0, speaker_prefix: str = ""
 ) -> list[dict]:
@@ -113,10 +156,12 @@ def segments_from_words(
     segments: list[dict] = []
     current: dict[str, Any] | None = None
     parts: list[str] = []
+    seg_words: list[dict] = []
     pending: list[str] = []  # untimed text seen before any timed word
+    pending_words: list[dict] = []
 
     def flush() -> None:
-        nonlocal current, parts
+        nonlocal current, parts, seg_words
         if current is not None:
             text = re.sub(r"\s+", " ", "".join(parts)).strip()
             if text:
@@ -127,9 +172,12 @@ def segments_from_words(
                 }
                 if current.get("speaker"):
                     seg["speaker"] = current["speaker"]
+                if seg_words:
+                    seg["words"] = seg_words
                 segments.append(seg)
         current = None
         parts = []
+        seg_words = []
 
     for word in words:
         if not isinstance(word, Mapping):
@@ -143,11 +191,13 @@ def segments_from_words(
             continue
         start = _as_float(word.get("start"))
         end = _as_float(word.get("end"))
+        api_word = _api_word(text, kind, start, end, offset)
         if start is None or end is None:
             target = parts if current is not None else pending
             if kind == "audio_event" and target and not target[-1].endswith(" "):
                 target.append(" ")
             target.append(text)
+            (seg_words if current is not None else pending_words).append(api_word)
             continue
         raw_speaker = word.get("speaker_id")
         speaker = f"{speaker_prefix}{raw_speaker}" if isinstance(raw_speaker, str) and raw_speaker else None
@@ -166,14 +216,24 @@ def segments_from_words(
             if pending:
                 parts.extend(pending)
                 pending.clear()
+            if pending_words:
+                seg_words.extend(pending_words)
+                pending_words.clear()
         if kind == "audio_event" and parts and not parts[-1].endswith(" "):
             parts.append(" ")
         parts.append(text)
+        seg_words.append(api_word)
         current["end"] = max(current["end"], end, start)
-    if current is None and "".join(pending).strip() and segments:
+    if current is None and segments and ("".join(pending).strip() or pending_words):
         # Trailing untimed text: attach to the last segment.
-        segments[-1]["text"] = re.sub(r"\s+", " ", segments[-1]["text"] + " " + "".join(pending)).strip()
-        pending.clear()
+        if pending:
+            segments[-1]["text"] = re.sub(
+                r"\s+", " ", segments[-1]["text"] + " " + "".join(pending)
+            ).strip()
+            pending.clear()
+        if pending_words:
+            segments[-1].setdefault("words", []).extend(pending_words)
+            pending_words.clear()
     flush()
     return segments
 

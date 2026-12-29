@@ -117,7 +117,7 @@ from scribe.obs.live_logs import job_log_buffer
 from scribe.pipeline import ffmpeg, media_store, prompts, summarizer, transcribe_providers, uploads
 from scribe.pipeline.downloader import initial_video_key, parse_youtube_video_id
 from scribe.pipeline.frontmatter_inject import inject_author_frontmatter
-from scribe.pipeline.segments import speaker_count
+from scribe.pipeline.segments import segments_for_api, speaker_count
 from scribe.source_links import source_link_for_url
 from scribe.worker import wakeup
 
@@ -2088,6 +2088,10 @@ def get_transcript_md(
 @router.get("/transcripts/{transcript_id}/segments.json", response_model=TranscriptSegments)
 def get_transcript_segments(
     transcript_id: int,
+    include: str | None = Query(
+        default=None,
+        description='Optional "words" to include per-segment word timings when stored.',
+    ),
     session: Session = Depends(get_session),
     actor: Actor = Depends(require_actor),
 ) -> TranscriptSegments:
@@ -2096,11 +2100,13 @@ def get_transcript_segments(
     t = _require_owned_transcript(transcript_id, session, actor)
     if not t.transcript_segments:
         raise HTTPException(status_code=404, detail=f"transcript {transcript_id} has no timestamps")
+    include_words = include == "words"
+    rows = segments_for_api(t.transcript_segments, include_words=include_words)
     return TranscriptSegments(
         transcript_id=t.id,
         transcribe_provider=t.transcribe_provider,
         speaker_count=speaker_count(t.transcript_segments),
-        segments=[TranscriptSegment(**seg) for seg in t.transcript_segments],
+        segments=[TranscriptSegment(**seg) for seg in rows],
     )
 
 
