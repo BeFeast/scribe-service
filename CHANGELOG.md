@@ -4,6 +4,13 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.34.57] - 2026-12-29
+
+_Bump: patch_
+
+- chore(deps): update python-dotenv to 1.2.5 (#607)
+- ci: route Forgejo CI test job to light runner
+
 ## [v0.34.56] - 2026-12-28
 
 _Bump: patch_
