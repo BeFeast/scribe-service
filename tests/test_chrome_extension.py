@@ -30,17 +30,13 @@ def test_manifest_v3_extension_contract() -> None:
         "notifications",
         "storage",
     } <= set(manifest["permissions"])
-    assert "https://scribe.oklabs.uk/*" in manifest["host_permissions"]
-    # Default install must remain lean — youtube host permission is opt-in.
-    assert "https://*.youtube.com/*" not in manifest["host_permissions"]
-    assert "https://www.youtube.com/*" not in manifest["host_permissions"]
-    # Optional host permissions are narrowed to YouTube origins only (#350); the
-    # Scribe base-URL origin is requested dynamically from the options page.
-    # No all-sites wildcard may be requested up front.
-    assert "http://*/*" not in manifest["optional_host_permissions"]
-    assert "https://*/*" not in manifest["optional_host_permissions"]
-    assert "https://*.youtube.com/*" in manifest["optional_host_permissions"]
-    assert "https://youtu.be/*" in manifest["optional_host_permissions"]
+    assert manifest["host_permissions"] == ["https://scribe.oklabs.uk/*"]
+    assert set(manifest["optional_host_permissions"]) == {
+        "https://*.youtube.com/*",
+        "https://youtu.be/*",
+        "http://*/*",
+        "https://*/*",
+    }
     assert manifest["icons"]["16"] == "icons/scribe-16.png"
     assert manifest["icons"]["48"] == "icons/scribe-48.png"
     assert manifest["icons"]["128"] == "icons/scribe-128.png"
@@ -460,6 +456,87 @@ def test_extension_docs_describe_youtube_cookie_flow() -> None:
 # ---------------------------------------------------------------------------
 
 _BUN_BIN = shutil.which("bun")
+
+
+@pytest.mark.parametrize(
+    ("value", "permission", "decision", "saved_url", "message"),
+    [
+        ("https://scribe.oklabs.uk", None, "deny", "https://scribe.oklabs.uk", "Saved."),
+        (
+            "http://192.0.2.10:13120/scribe/",
+            "http://192.0.2.10:13120/*",
+            "allow",
+            "http://192.0.2.10:13120/scribe",
+            "Saved.",
+        ),
+        (
+            "https://scribe.example",
+            "https://scribe.example:443/*",
+            "deny",
+            None,
+            "Chrome did not grant access to https://scribe.example.",
+        ),
+        (
+            "http://[2001:db8::1]:8080",
+            "http://[2001:db8::1]:8080/*",
+            "error",
+            None,
+            "Permission request failed.",
+        ),
+        ("https://*/", None, "allow", None, "Base URL must specify a single host."),
+    ],
+)
+def test_options_requests_only_configured_origin_before_saving(
+    value: str, permission: str | None, decision: str, saved_url: str | None, message: str
+) -> None:
+    if _BUN_BIN is None:
+        pytest.skip("bun is required to run the options.js test")
+    script = """
+        const elements = {
+          "#settings-form": { addEventListener: (_type, handler) => { save = handler; } },
+          "#base-url": { value: input },
+          "#bearer-token": { value: " example-token " },
+          "#status": { style: {} },
+        };
+        let save;
+        const calls = [];
+        globalThis.document = {
+          querySelector: (selector) => elements[selector],
+          addEventListener: () => {},
+        };
+        globalThis.chrome = {
+          permissions: {
+            request: async ({ origins }) => {
+              calls.push(["request", origins]);
+              if (decision === "error") throw new Error("Permission request failed.");
+              return decision === "allow";
+            },
+          },
+          storage: {
+            sync: { set: async (value) => calls.push(["sync", value]) },
+            local: { set: async (value) => calls.push(["local", value]) },
+          },
+        };
+        await import(optionsFile);
+        await save({ preventDefault() {} });
+        console.log(JSON.stringify({ calls, status: elements["#status"].textContent }));
+    """
+    prefix = (
+        f"const input = {json.dumps(value)}, decision = {json.dumps(decision)}, "
+        f"optionsFile = {json.dumps(str(EXTENSION / 'options.js'))};"
+    )
+    proc = subprocess.run(
+        [_BUN_BIN, "-e", prefix + script], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    expected_calls = []
+    if permission:
+        expected_calls.append(["request", [permission]])
+    if saved_url:
+        expected_calls.extend(
+            [["sync", {"baseUrl": saved_url}], ["local", {"bearerToken": "example-token"}]]
+        )
+    assert json.loads(proc.stdout) == {"calls": expected_calls, "status": message}
 
 
 def _run_serializer(cookies: list) -> str:

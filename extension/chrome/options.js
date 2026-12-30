@@ -55,16 +55,18 @@ async function saveOptions(event) {
   let baseUrl;
   try {
     baseUrl = normalizeBaseUrl(baseUrlInput.value);
+    const url = new URL(baseUrl);
+    if (url.origin !== DEFAULT_BASE_URL) {
+      // Chromium treats a missing port in a match pattern as any port.
+      const port = url.port || (url.protocol === "https:" ? "443" : "80");
+      const originPattern = `${url.protocol}//${url.hostname}:${port}/*`;
+      const granted = await chrome.permissions.request({ origins: [originPattern] });
+      if (!granted) {
+        throw new Error(`Chrome did not grant access to ${url.origin}.`);
+      }
+    }
   } catch (error) {
     status.textContent = error.message;
-    status.style.color = "#b3261e";
-    return;
-  }
-
-  const originPattern = `${new URL(baseUrl).origin}/*`;
-  const granted = await chrome.permissions.request({ origins: [originPattern] });
-  if (!granted) {
-    status.textContent = `Chrome did not grant access to ${new URL(baseUrl).origin}.`;
     status.style.color = "#b3261e";
     return;
   }
@@ -110,6 +112,9 @@ function normalizeBaseUrl(value) {
   const parsed = new URL(trimmed);
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error("Base URL must start with http:// or https://.");
+  }
+  if (parsed.hostname.includes("*")) {
+    throw new Error("Base URL must specify a single host.");
   }
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
 }
