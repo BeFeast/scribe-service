@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Each `vX.Y.Z`
 section is generated per release from the merged pull-request titles in the
 tag range. See the README for how a release is cut.
 
+## [v0.35.1] - 2026-12-30
+
+_Bump: patch_
+
+- chore(deps): bump fastapi 0.168.5 -> 0.169.1 (#610)
+
 ## [v0.35.0] - 2026-12-29
 
 _Bump: minor_
