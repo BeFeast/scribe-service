@@ -463,6 +463,21 @@ def test_partial_timings_keep_full_text(monkeypatch, tmp_path) -> None:
     assert result.segments[0]["text"] == "שלום חסר עולם"
 
 
+def test_no_space_speaker_change_keeps_word_timings(monkeypatch, tmp_path) -> None:
+    words = [
+        {"text": "你好", "start": 0.1, "end": 0.5, "type": "word", "speaker_id": "speaker_0"},
+        {"text": "世界", "start": 0.6, "end": 1.0, "type": "word", "speaker_id": "speaker_1"},
+    ]
+    payload = _stt_payload(language_code="zho", text="你好世界", words=words)
+    _install(monkeypatch, stt=_Resp(200, payload))
+    result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert result.segments is not None
+    assert [seg["words"] for seg in result.segments] == [
+        [{"text": "你好", "start": 0.1, "end": 0.5, "type": "word"}],
+        [{"text": "世界", "start": 0.6, "end": 1.0, "type": "word"}],
+    ]
+
+
 def test_words_missing_falls_back_to_plain_text(monkeypatch, tmp_path) -> None:
     _install(monkeypatch, stt=_Resp(200, _stt_payload(words=[])))
     result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))

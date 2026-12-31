@@ -187,10 +187,20 @@ def test_elevenlabs_job_persists_segments_credits_and_counts_toward_cap(db_sessi
     assert len(transcript.transcript_segments) == 2
     assert transcript.transcript_segments[0]["text"] == "Shalom."
     assert transcript.transcript_segments[1]["text"] == "Hi."
-    from scribe.pipeline.segments import words_match_segment_text
+    from fastapi.testclient import TestClient
 
-    for seg in transcript.transcript_segments:
-        assert words_match_segment_text(seg.get("words", []), seg["text"])
+    from scribe.api.routes import get_session
+    from scribe.main import app
+
+    expected_words = [[{k: v for k, v in word.items() if k != "speaker_id"}] for word in words]
+    assert [seg["words"] for seg in transcript.transcript_segments] == expected_words
+    path = f"/transcripts/{transcript.id}/segments.json"
+    monkeypatch.setitem(app.dependency_overrides, get_session, lambda: db_session)
+    with TestClient(app) as client:
+        default = client.get(path).json()["segments"]
+        detailed = client.get(path, params={"include": "words"}).json()["segments"]
+    assert [seg.pop("words") for seg in detailed] == expected_words
+    assert detailed == default
     assert "[00:00:01] Speaker 2: Hi." in transcript.transcript_md
 
     from scribe.db.models import ElevenLabsCreditEntry

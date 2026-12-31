@@ -247,11 +247,26 @@ def _tokens(text: str) -> list[str]:
 
 def covers_text(segments: Iterable[dict], text: str) -> bool:
     """True when the segments carry exactly the words of `text`, in order
-    (only case and punctuation ignored). ElevenLabs puts audio-event tags in
+    (ignoring case and punctuation). A segment break can also fall inside a
+    token in scripts without spaces. ElevenLabs puts audio-event tags in
     both `text` and `words[]`, so they take part in the comparison like any
     other word and cannot mask a missing one."""
-    joined = " ".join(seg.get("text", "") for seg in segments)
-    return _tokens(joined) == _tokens(text)
+    expected = iter(_tokens(text))
+    token = next(expected, None)
+    offset = 0
+    for seg in segments:
+        for index, part in enumerate(_tokens(seg.get("text", ""))):
+            # Only a segment boundary may split a source token. Keep ordinary
+            # word boundaries significant within each segment.
+            if offset and index:
+                return False
+            if token is None or not token.startswith(part, offset):
+                return False
+            offset += len(part)
+            if offset == len(token):
+                token = next(expected, None)
+                offset = 0
+    return token is None
 
 
 def speaker_count(segments: Iterable[dict] | None) -> int:

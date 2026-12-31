@@ -233,4 +233,9 @@ def test_covers_text() -> None:
     assert not covers_text([{"text": "Please leave"}], "Please [do not] leave")
     assert not covers_text([{"text": "Please leave"}], "Please (laughter) leave")
     assert not covers_text([{"text": "b a"}], "a b")
+    split = [{"text": "A 你"}, {"text": "好世"}, {"text": "界 B"}]
+    assert covers_text(split, "A 你好世界 B")
+    assert not covers_text(split, "A 你好世界啊 B")
+    assert not covers_text([{"text": "now here"}], "nowhere")
+    assert not covers_text([{"text": "nowhere"}], "now here")
     assert covers_text([], "")
