@@ -16,8 +16,13 @@
 #   * share a local-driver named volume between the agent and scribe so
 #     scribe's entrypoint can source /secrets/scribe.env
 #
-# The destination env-file is written with 0600 permissions; do not bind
-# the volume from a path that exposes it to other tenants on the host.
+# Upstream infisical/cli runs as root (0:0) and creates destination templates
+# via os.Create under default umask 0022 (mode 0644, root:root; upstream has
+# no template permission or group config yet — see Infisical/cli#339). That
+# read bit is how the non-root scribe container (UID/GID 1001, :ro mount)
+# sources /secrets/scribe.env at boot. Isolation therefore relies on keeping
+# scribe-secrets a dedicated local-driver named volume mounted exclusively by
+# infisical-agent (rw) and scribe (ro) — never a shared volume or host bind.
 
 infisical:
   address: "http://infisical-app:8080"

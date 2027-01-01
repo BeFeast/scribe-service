@@ -124,6 +124,33 @@ def test_compose_runs_infisical_agent_sidecar() -> None:
     assert "scribe-secrets:/secrets" in compose
 
 
+def test_compose_scribe_secrets_volume_is_exclusive_to_writer_and_reader() -> None:
+    """#449: infisical/cli renders /secrets/scribe.env as 0:0 0644 (os.Create
+    under umask 0022; Infisical/cli#339), so isolation relies on scribe-secrets
+    staying a dedicated local-driver named volume mounted only by
+    infisical-agent (rw) and scribe (:ro)."""
+    compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+    services_section = compose.split("\nvolumes:\n", maxsplit=1)[0]
+    service_blocks = re.findall(
+        r"^  ([a-z0-9-]+):\n((?:(?: {4}.*)?\n)+)",
+        services_section,
+        re.MULTILINE,
+    )
+    assert service_blocks, "compose.yaml must declare services"
+
+    consumers: dict[str, list[str]] = {}
+    for name, body in service_blocks:
+        mounts = re.findall(r"^\s*-\s*(scribe-secrets:\S+)\s*$", body, re.MULTILINE)
+        if mounts:
+            consumers[name] = mounts
+
+    assert consumers == {
+        "scribe": ["scribe-secrets:/secrets:ro"],
+        "infisical-agent": ["scribe-secrets:/secrets"],
+    }
+    assert re.search(r"^  scribe-secrets:\n    driver: local$", compose, re.MULTILINE)
+
+
 def test_compose_infisical_agent_image_is_pinned() -> None:
     """#449: the secrets sidecar must not change version on `docker compose pull`."""
     compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")

@@ -19,7 +19,15 @@ is reproducible instead of tribal knowledge.
 | `/data/tmp`                 | named volume    | `scribe-tmp`                 | UID 1001 (chown on first use)|
 | `/data/prompts`             | bind-mount (ro) | `./prompts`                  | any (mounted read-only)      |
 | `/backups`                  | named volume    | `scribe-backups`             | UID 1001 (chown on first use)|
-| `/secrets`                  | named volume    | `scribe-secrets`             | rendered 0600 by the agent  |
+| `/secrets`                  | named volume (ro in `scribe`) | `scribe-secrets` | `0:0` (`0755` dir, `0644` `scribe.env` from `infisical-agent`; dedicated volume) |
+
+`scribe-secrets` intentionally remains `0:0` (`0755` directory, `0644`
+`scribe.env`): upstream `infisical/cli` runs as `0:0` and renders templates via
+`os.Create` under default `umask 0022` (no template file-mode or group setting
+exists upstream yet; see `Infisical/cli#339`), while `scribe` reads the file as
+`1001:1001` through a `:ro` mount. Do **not** `chmod 0600` `/secrets/scribe.env`
+under `0:0` (that locks `1001:1001` out at boot), and keep `scribe-secrets`
+attached exclusively to `infisical-agent` (rw) and `scribe` (ro).
 
 The image's `Dockerfile` `chown -R scribe:scribe /home/scribe /data/tmp` sets
 ownership on first creation of the in-container paths and of newly created

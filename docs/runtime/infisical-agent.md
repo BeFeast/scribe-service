@@ -73,8 +73,15 @@ Notes:
 - The machine-identity `client-id`/`client-secret` files live outside
   the repo at `./infisical-agent/identity/` with `chmod 0600` and the
   containing directory `chmod 0700`. They are mounted read-only.
-- The rendered env-file is read-only inside scribe. The Infisical Agent
-  writes it with restricted permissions.
+- The rendered env-file is mounted read-only (`:ro`) inside `scribe`
+  (`1001:1001`). Upstream `infisical/cli` runs as `0:0` and renders templates
+  via `os.Create` under default `umask 0022` (`0:0 0644` inside `0:0 0755`
+  `/secrets`, truncating in-place on refresh; template file-mode and group
+  configuration are not yet supported upstream, see `Infisical/cli#339`).
+  Isolation is enforced at the volume boundary: `scribe-secrets` must remain a
+  dedicated `local`-driver named volume mounted exclusively by
+  `infisical-agent` (`rw`) and `scribe` (`ro`), never shared with other
+  containers or bind-mounted from a multi-tenant host path.
 
 ## Fail-modes (verified at runtime)
 
