@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
+from unicodedata import name
 
 __all__ = [
     "covers_text",
@@ -236,6 +237,19 @@ def segments_from_words(
 
 
 _WORD = re.compile(r"\w+", re.UNICODE)
+# Use Unicode names so the check includes supplementary ideographs.
+_SPACELESS_LETTER_NAMES = (
+    "CJK UNIFIED IDEOGRAPH-",
+    "CJK COMPATIBILITY IDEOGRAPH-",
+    "IDEOGRAPHIC ITERATION MARK",
+    "HIRAGANA ",
+    "KATAKANA ",
+    "KATAKANA-HIRAGANA ",
+    "THAI ",
+    "LAO ",
+    "KHMER ",
+    "MYANMAR ",
+)
 
 
 def _tokens(text: str) -> list[str]:
@@ -253,11 +267,16 @@ def covers_text(segments: Iterable[dict], text: str) -> bool:
     offset = 0
     for seg in segments:
         for index, part in enumerate(_tokens(seg.get("text", ""))):
-            # Only a segment boundary may split a source token. Keep ordinary
-            # word boundaries significant within each segment.
+            # A partial match must continue at the next segment boundary.
             if offset and index:
                 return False
             if token is None or not token.startswith(part, offset):
+                return False
+            # Check the whole token once, when its first fragment matches.
+            if not offset and part != token and not all(
+                char.isalpha() and name(char, "").startswith(_SPACELESS_LETTER_NAMES)
+                for char in token
+            ):
                 return False
             offset += len(part)
             if offset == len(token):

@@ -478,6 +478,17 @@ def test_no_space_speaker_change_keeps_word_timings(monkeypatch, tmp_path) -> No
     ]
 
 
+def test_word_split_across_segments_falls_back_to_plain_text(monkeypatch, tmp_path) -> None:
+    words = [
+        {"text": "now", "start": 0.0, "end": 0.3, "type": "word"},
+        {"text": "here", "start": 1.9, "end": 2.1, "type": "word"},
+    ]
+    _install(monkeypatch, stt=_Resp(200, _stt_payload(text="nowhere", words=words)))
+    result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))
+    assert result.segments is None
+    assert result.transcript_md.split("## Transcript\n\n", 1)[1].strip() == "nowhere"
+
+
 def test_words_missing_falls_back_to_plain_text(monkeypatch, tmp_path) -> None:
     _install(monkeypatch, stt=_Resp(200, _stt_payload(words=[])))
     result = ElevenLabsTranscribeProvider(_settings()).transcribe(_request(tmp_path))

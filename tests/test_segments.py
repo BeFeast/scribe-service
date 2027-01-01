@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 
 from scribe.pipeline.segments import (
+    covers_text,
     format_timestamp,
     render_timestamped_text,
     replace_transcript_body,
@@ -245,8 +246,6 @@ def test_segments_from_words_invariant_on_all_fixtures() -> None:
 
 
 def test_covers_text() -> None:
-    from scribe.pipeline.segments import covers_text
-
     segs = [{"text": "a b, c"}]
     assert covers_text(segs, "A b c.")
     assert not covers_text(segs, "a b c d")
@@ -262,3 +261,15 @@ def test_covers_text() -> None:
     assert not covers_text([{"text": "now here"}], "nowhere")
     assert not covers_text([{"text": "nowhere"}], "now here")
     assert covers_text([], "")
+
+
+@pytest.mark.parametrize(("first", "second"), [("now", "here"), ("при", "вет"), ("של", "ום")])
+def test_covers_text_requires_whole_words_in_spaced_scripts(first: str, second: str) -> None:
+    segments = [{"text": first}, {"text": second}]
+    assert not covers_text(segments, first + second)
+    assert covers_text(segments, f"{first} {second}")
+
+
+@pytest.mark.parametrize(("first", "second"), [("你好", "世界"), ("ภาษา", "ไทย")])
+def test_covers_text_allows_splits_in_spaceless_scripts(first: str, second: str) -> None:
+    assert covers_text([{"text": first}, {"text": second}], first + second)
