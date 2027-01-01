@@ -100,17 +100,14 @@ def offset_segments(segments: Iterable[dict], offset: float) -> list[dict]:
 def _api_word(
     text: str, kind: str, start: float | None, end: float | None, offset: float
 ) -> dict[str, Any]:
-    entry: dict[str, Any] = {
+    if start is not None and end is not None:
+        end = max(end, start)
+    return {
         "text": re.sub(r"\s+", " ", text).strip(),
         "type": "audio_event" if kind == "audio_event" else "word",
+        "start": round(start + offset, 2) if start is not None else None,
+        "end": round(end + offset, 2) if end is not None else None,
     }
-    if start is not None and end is not None:
-        entry["start"] = round(start + offset, 2)
-        entry["end"] = round(max(end, start) + offset, 2)
-    else:
-        entry["start"] = None
-        entry["end"] = None
-    return entry
 
 
 def words_match_segment_text(words: Iterable[Mapping[str, Any]], segment_text: str) -> bool:

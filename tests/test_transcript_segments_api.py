@@ -1,13 +1,15 @@
 """GET /transcripts/{id}/segments.json — legacy shape and ?include=words."""
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 from fastapi.testclient import TestClient
 
 from scribe.api import routes as routes_module
 from scribe.db.models import Job, JobStatus, Transcript
 from scribe.main import app
-from scribe.pipeline.segments import words_match_segment_text
+from scribe.pipeline.segments import segments_from_words, words_match_segment_text
 
 
 @pytest.fixture()
@@ -71,6 +73,31 @@ def test_segments_json_include_words(client, db_session) -> None:
         {"start": 0.5, "end": 1.0, "text": "world.", "type": "word"},
     ]
     assert words_match_segment_text(seg["words"], seg["text"])
+
+
+@pytest.mark.parametrize(
+    ("offset", "start_only", "end_only"), [(0.0, 0.5, 1.2), (10.126, 10.63, 11.33)]
+)
+def test_segments_json_preserves_partial_word_timings(monkeypatch, offset, start_only, end_only):
+    words = [
+        {"start": 0.0, "end": 0.4, "text": "Hello"},
+        {"type": "spacing", "text": " "},
+        {"start": 0.5, "end": None, "text": "world"},
+        {"type": "spacing", "text": " "},
+        {"start": None, "end": 1.2, "text": "again"},
+    ]
+    transcript = Transcript(id=1, transcript_segments=segments_from_words(words, offset=offset))
+    session = Mock()
+    session.get.return_value = transcript
+    monkeypatch.setitem(app.dependency_overrides, routes_module.get_session, lambda: session)
+
+    response = TestClient(app).get("/transcripts/1/segments.json", params={"include": "words"})
+
+    assert response.status_code == 200
+    assert response.json()["segments"][0]["words"][1:] == [
+        {"start": start_only, "end": None, "text": "world", "type": "word"},
+        {"start": None, "end": end_only, "text": "again", "type": "word"},
+    ]
 
 
 def test_segments_json_preserves_null_fields(client, db_session) -> None:

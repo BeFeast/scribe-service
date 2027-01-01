@@ -1,6 +1,8 @@
 """Timed segment helpers shared by the transcription providers."""
 from __future__ import annotations
 
+import pytest
+
 from scribe.pipeline.segments import (
     format_timestamp,
     render_timestamped_text,
@@ -160,6 +162,27 @@ def test_offset_changes_only_timestamps() -> None:
         assert b["text"] == a["text"]
         assert b["start"] == round(a["start"] + 120.0, 2)
         assert b["end"] == round(a["end"] + 120.0, 2)
+
+
+@pytest.mark.parametrize(
+    ("offset", "start_only", "end_only", "clamped"),
+    [(0.0, 0.5, 1.2, 1.3), (10.126, 10.63, 11.33, 11.43)],
+)
+def test_words_preserve_known_boundaries(offset, start_only, end_only, clamped) -> None:
+    words = [
+        _word("Hello", 0.0, 0.4), SP, _word("world", 0.5, None),
+        SP, _word("again", None, 1.2), SP, _word("with", None, None),
+        SP, _word("timings", 1.3, 1.25),
+    ]
+    segments = segments_from_words(words, offset=offset)
+    assert len(segments) == 1
+    assert segments[0]["text"] == "Hello world again with timings"
+    assert segments[0]["words"][1:] == [
+        {"text": "world", "type": "word", "start": start_only, "end": None},
+        {"text": "again", "type": "word", "start": None, "end": end_only},
+        {"text": "with", "type": "word", "start": None, "end": None},
+        {"text": "timings", "type": "word", "start": clamped, "end": clamped},
+    ]
 
 
 def test_trailing_untimed_words_attach_to_last_segment() -> None:
