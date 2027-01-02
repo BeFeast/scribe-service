@@ -106,6 +106,7 @@ That is more than seven days of local journal capacity for scribe output.
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/jobs` | Submit a URL. Body: `{url, source?}`. Dedups by `video_id` against completed transcripts + in-flight jobs. |
+| `GET` | `/jobs/quote?url=…&duration_seconds=…` | Before a submission: the job this Scribe already has for the video, and the estimated price of its length |
 | `GET` | `/jobs/{id}` | Job status + embedded transcript when done |
 | `GET` | `/transcripts` | List, paginated |
 | `GET` | `/transcripts/{id}/summary.md` | Raw summary Markdown |

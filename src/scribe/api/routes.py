@@ -58,6 +58,7 @@ from scribe.api.schemas import (
     JobCreate,
     JobHistoryResponse,
     JobHistoryRow,
+    JobQuote,
     JobStageView,
     JobView,
     LibraryResponse,
@@ -1327,6 +1328,53 @@ async def create_upload_job(
     return JobView(
         job_id=job.id, url=job.url, video_id=video_id, status=job.status.value,
         **_source_fields(job.url), title=filename, correlation_id=correlation_id,
+    )
+
+
+@router.get("/jobs/quote", response_model=JobQuote)
+def quote_job(
+    url: str = Query(max_length=2048, description="Video the client is about to submit"),
+    duration_seconds: float = Query(0, ge=0, le=7 * 24 * 3600, allow_inf_nan=False),
+    session: Session = Depends(get_session),
+    actor: Actor = Depends(require_actor),
+) -> JobQuote:
+    """Is this video here already, and what would its transcription cost?
+
+    Read-only. A client that uploads the audio itself (POST /jobs/upload) is
+    deduplicated by content only, so it asks here first by the address."""
+    video_id = initial_video_key(url)
+    transcript = session.scalar(
+        _actor_filter(
+            select(Transcript).where(
+                Transcript.video_id == video_id,
+                Transcript.acceptance_run_id.is_(None),
+            ),
+            Transcript,
+            actor,
+        ).order_by(Transcript.id.desc()).limit(1)
+    )
+    known_id, known_status = (transcript.job_id, JobStatus.done.value) if transcript else (None, None)
+    if known_id is None:
+        active = session.scalar(
+            _actor_filter(
+                select(Job).where(
+                    Job.video_id == video_id,
+                    Job.status.in_(_ACTIVE),
+                    Job.acceptance_run_id.is_(None),
+                ),
+                Job,
+                actor,
+            ).order_by(Job.id.desc()).limit(1)
+        )
+        if active is not None:
+            known_id, known_status = active.id, active.status.value
+    provider, estimated = transcribe_providers.estimate_cost_usd(duration_seconds)
+    return JobQuote(
+        video_id=video_id,
+        known_job_id=known_id,
+        known_status=known_status,
+        provider=provider,
+        estimated_usd=None if estimated is None else round(estimated, 4),
     )
 
 

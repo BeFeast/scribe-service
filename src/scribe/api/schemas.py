@@ -341,6 +341,19 @@ class JobView(BaseModel):
     not_before: dt.datetime | None = None
 
 
+class JobQuote(BaseModel):
+    """What a client can tell its user before it submits a video."""
+
+    video_id: str
+    # Work this Scribe already has for the video; submitting it again is waste.
+    known_job_id: int | None = None
+    known_status: str | None = None
+    # First configured transcription provider. A fallback may cost otherwise.
+    provider: str | None = None
+    # None: unknown length, or a provider that bills by machine time.
+    estimated_usd: float | None = None
+
+
 class PromptVersionView(BaseModel):
     id: str
     len_chars: int

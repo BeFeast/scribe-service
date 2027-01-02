@@ -1486,6 +1486,26 @@ PROVIDER_REGISTRY: dict[str, type[TranscribeProvider]] = {
 }
 
 
+def estimate_cost_usd(
+    duration_seconds: float, settings_obj: Settings | None = None
+) -> tuple[str | None, float | None]:
+    """The first configured provider and what it would take for this much audio.
+
+    Offline: no provider is asked. ``None`` as the price means that it cannot be
+    told from the length, as for a rented GPU."""
+    s = settings_obj or default_settings
+    name = next(iter(s.transcribe_providers or []), None)
+    if name is None or duration_seconds <= 0:
+        return name, None
+    if name == "elevenlabs":
+        credits = ElevenLabsTranscribeProvider(s).estimate_credits(duration_seconds)
+        return name, credits * float(s.elevenlabs_usd_per_credit)
+    if name in ("groq", "openai"):
+        per_minute = getattr(s, f"{name}_transcribe_cost_per_minute_usd")
+        return name, duration_seconds / 60.0 * float(per_minute)
+    return name, None
+
+
 def build_provider_chain(
     settings_obj: Settings | None = None,
     *,
